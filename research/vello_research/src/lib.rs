@@ -114,6 +114,7 @@
 use pollster as _;
 
 mod debug;
+mod glyph_source;
 mod recording;
 mod render;
 mod scene;
@@ -154,6 +155,7 @@ use peniko::ImageData;
 #[cfg(feature = "wgpu")]
 pub use wgpu;
 
+pub use glyph_source::{GlyphSource, GlyphSources, bitmap_image};
 pub use scene::{DrawGlyphs, Scene};
 pub use vello_encoding::{FontEmbolden, Glyph, NormalizedCoord};
 
