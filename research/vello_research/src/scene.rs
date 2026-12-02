@@ -1,20 +1,17 @@
 // Copyright 2022 the Vello Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-use std::io::Cursor;
-use std::sync::Arc;
-
+use crate::glyph_source::{GlyphSource, GlyphSources, bitmap_image};
 use peniko::{
-    BlendMode, Blob, Brush, BrushRef, Color, ColorStop, ColorStops, ColorStopsSource, Compose,
-    Extend, Fill, FontData, Gradient, ImageBrush, ImageBrushRef, ImageData, StyleRef,
+    BlendMode, Brush, BrushRef, Color, ColorStop, ColorStops, ColorStopsSource, Compose, Extend,
+    Fill, FontData, Gradient, ImageBrush, ImageBrushRef, StyleRef,
     color::{AlphaColor, DynamicColor, Srgb, palette},
     kurbo::{Affine, BezPath, Point, Rect, Shape, Stroke, StrokeOpts, Vec2},
 };
-use png::{BitDepth, ColorType, Transformations};
 use skrifa::bitmap::BitmapFormat;
 use skrifa::{
     GlyphId, MetadataProvider, OutlineGlyphCollection, bitmap,
-    color::{ColorGlyph, ColorPainter},
+    color::ColorPainter,
     instance::LocationRef,
     outline::{DrawSettings, OutlinePen},
     prelude::Size,
@@ -690,8 +687,7 @@ impl<'a> DrawGlyphs<'a> {
     pub fn draw(mut self, style: impl Into<StyleRef<'a>>, glyphs: impl Iterator<Item = Glyph>) {
         let font_index = self.run.font.index;
         let font = skrifa::FontRef::from_index(self.run.font.data.as_ref(), font_index).unwrap();
-        let bitmaps = font.bitmap_strikes();
-        if font.colr().is_ok() && font.cpal().is_ok() || !bitmaps.is_empty() {
+        if GlyphSources::new(&font).has_color() {
             self.try_draw_colr(style.into(), glyphs);
         } else {
             // Shortcut path - no need to test each glyph for a colr outline
@@ -742,7 +738,7 @@ impl<'a> DrawGlyphs<'a> {
             (-self.run.font_size / upem).into(),
         );
 
-        let color_collection = font.color_glyphs();
+        let sources = GlyphSources::new(&font);
         let bitmaps = font.bitmap_strikes();
         let is_apple_color_emoji = bitmaps.format() == Some(BitmapFormat::Sbix)
             && font
@@ -758,22 +754,14 @@ impl<'a> DrawGlyphs<'a> {
         let location = LocationRef::new(&coords);
         loop {
             let ppem = self.run.font_size;
-            let outline_glyphs = (&mut glyphs).take_while(|glyph| {
-                let glyph_id = GlyphId::new(glyph.id);
-                match color_collection.get(glyph_id) {
-                    Some(color) => {
-                        final_glyph = Some((EmojiLikeGlyph::Colr(color), *glyph));
+            let outline_glyphs =
+                (&mut glyphs).take_while(|glyph| match sources.get(GlyphId::new(glyph.id), ppem) {
+                    GlyphSource::Outline => true,
+                    source => {
+                        final_glyph = Some((source, *glyph));
                         false
                     }
-                    None => match bitmaps.glyph_for_size(Size::new(ppem), glyph_id) {
-                        Some(bitmap) => {
-                            final_glyph = Some((EmojiLikeGlyph::Bitmap(bitmap), *glyph));
-                            false
-                        }
-                        None => true,
-                    },
-                }
-            });
+                });
             self.run.glyphs.start = self.run.glyphs.end;
             self.run.stream_offsets = self.scene.encoding.stream_offsets();
             outline_count += self.draw_outline_glyphs(style, outline_glyphs);
@@ -784,98 +772,12 @@ impl<'a> DrawGlyphs<'a> {
             };
 
             match emoji {
+                // Drawn with the run's other outline glyphs, above.
+                GlyphSource::Outline => {}
                 // TODO: This really needs to be moved to resolve time to get proper caching, etc.
-                EmojiLikeGlyph::Bitmap(bitmap) => {
-                    let image = match bitmap.data {
-                        bitmap::BitmapData::Bgra(data) => {
-                            if bitmap.width * bitmap.height * 4
-                                != u32::try_from(data.len()).unwrap()
-                            {
-                                // TODO: Error once?
-                                log::error!("Invalid font");
-                                continue;
-                            }
-                            let data: Box<[u8]> = data
-                                .chunks_exact(4)
-                                .flat_map(|bytes| {
-                                    let [b, g, r, a] = bytes.try_into().unwrap();
-                                    [r, g, b, a]
-                                })
-                                .collect();
-                            ImageData {
-                                // TODO: The design of the Blob type forces the double boxing
-                                data: Blob::new(Arc::new(data)),
-                                // TODO: Use bgra8 to not transpose once it's supported.
-                                format: peniko::ImageFormat::Rgba8,
-                                // TODO: Use AlphaPremultiplied once it's supported
-                                alpha_type: peniko::ImageAlphaType::Alpha,
-                                width: bitmap.width,
-                                height: bitmap.height,
-                            }
-                        }
-                        bitmap::BitmapData::Png(data) => {
-                            let mut decoder = png::Decoder::new(Cursor::new(data));
-                            decoder.set_transformations(
-                                Transformations::ALPHA | Transformations::STRIP_16,
-                            );
-                            let Ok(mut reader) = decoder.read_info() else {
-                                log::error!("Invalid PNG in font");
-                                continue;
-                            };
-
-                            if reader.output_color_type() != (ColorType::Rgba, BitDepth::Eight) {
-                                log::error!("Unsupported `output_color_type`");
-                                continue;
-                            }
-                            let mut buf = vec![0; reader.output_buffer_size().unwrap_or_default()]
-                                .into_boxed_slice();
-
-                            let info = reader.next_frame(&mut buf).unwrap();
-                            if info.width != bitmap.width || info.height != bitmap.height {
-                                log::error!("Unexpected width and height");
-                                continue;
-                            }
-                            ImageData {
-                                // TODO: The design of the Blob type forces the double boxing
-                                data: Blob::new(Arc::new(buf)),
-                                format: peniko::ImageFormat::Rgba8,
-                                alpha_type: peniko::ImageAlphaType::Alpha,
-                                width: bitmap.width,
-                                height: bitmap.height,
-                            }
-                        }
-                        bitmap::BitmapData::Mask(mask) => {
-                            // TODO: Is this code worth having?
-                            let Some(masks) = bitmap_masks(mask.bpp) else {
-                                // TODO: Error once?
-                                log::warn!("Invalid bpp in bitmap glyph");
-                                continue;
-                            };
-
-                            if !mask.is_packed {
-                                // TODO: Error once?
-                                log::warn!("Unpacked mask data in font not yet supported");
-                                // TODO: How do we get the font name here?
-                                continue;
-                            }
-                            let alphas = mask.data.iter().flat_map(|it| {
-                                masks
-                                    .iter()
-                                    .map(move |mask| (it & mask.mask) >> mask.right_shift)
-                            });
-                            let data: Box<[u8]> = alphas
-                                .flat_map(|alpha| [u8::MAX, u8::MAX, u8::MAX, alpha])
-                                .collect();
-
-                            ImageData {
-                                // TODO: The design of the Blob type forces the double boxing
-                                data: Blob::new(Arc::new(data)),
-                                format: peniko::ImageFormat::Rgba8,
-                                alpha_type: peniko::ImageAlphaType::Alpha,
-                                width: bitmap.width,
-                                height: bitmap.height,
-                            }
-                        }
+                GlyphSource::Bitmap(bitmap) => {
+                    let Some(image) = bitmap_image(&bitmap) else {
+                        continue;
                     };
                     let image = ImageBrush::new(image).multiply_alpha(self.brush_alpha);
                     // Split into multiple statements because rustfmt breaks
@@ -920,7 +822,7 @@ impl<'a> DrawGlyphs<'a> {
                     }
                     self.scene.draw_image(image.as_ref(), transform);
                 }
-                EmojiLikeGlyph::Colr(colr) => {
+                GlyphSource::Colr(colr) => {
                     let transform = run_transform
                         * Affine::translate(Vec2::new(glyph.x.into(), glyph.y.into()))
                         * colr_scale
@@ -958,63 +860,6 @@ impl<'a> DrawGlyphs<'a> {
     }
 }
 
-struct BitmapMask {
-    mask: u8,
-    right_shift: u8,
-}
-
-fn bitmap_masks(bpp: u8) -> Option<&'static [BitmapMask]> {
-    const fn m(mask: u8, right_shift: u8) -> BitmapMask {
-        BitmapMask { mask, right_shift }
-    }
-    const fn byte(value: u8) -> BitmapMask {
-        BitmapMask {
-            mask: 1 << value,
-            right_shift: value,
-        }
-    }
-    match bpp {
-        1 => {
-            const BPP_1_MASK: &[BitmapMask] = &[
-                byte(0),
-                byte(1),
-                byte(2),
-                byte(3),
-                byte(4),
-                byte(5),
-                byte(6),
-                byte(7),
-            ];
-            Some(BPP_1_MASK)
-        }
-
-        2 => {
-            const BPP_2_MASK: &[BitmapMask] = {
-                &[
-                    m(0b0000_0011, 0),
-                    m(0b0000_1100, 2),
-                    m(0b0011_0000, 4),
-                    m(0b1100_0000, 6),
-                ]
-            };
-            Some(BPP_2_MASK)
-        }
-        4 => {
-            const BPP_4_MASK: &[BitmapMask] = &[m(0b0000_1111, 0), m(0b1111_0000, 4)];
-            Some(BPP_4_MASK)
-        }
-        8 => {
-            const BPP_8_MASK: &[BitmapMask] = &[m(u8::MAX, 0)];
-            Some(BPP_8_MASK)
-        }
-        _ => None,
-    }
-}
-
-enum EmojiLikeGlyph<'a> {
-    Bitmap(bitmap::BitmapGlyph<'a>),
-    Colr(ColorGlyph<'a>),
-}
 const BOUND: f64 = 100_000.;
 // Hack: If we don't have a clip box, we guess a rectangle we hope is big enough
 const DEFAULT_CLIP_RECT: Rect = Rect::new(-BOUND, -BOUND, BOUND, BOUND);
