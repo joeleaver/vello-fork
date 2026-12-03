@@ -178,6 +178,14 @@ impl Resolver {
         self.image_cache.mark_dirty(image);
     }
 
+    /// Lets go of the images the last [`Self::resolve`] reported for upload,
+    /// once they are recorded (rinch-patch). Until this call the resolver
+    /// holds them, so the renderer calls it right after recording the
+    /// writes; the resolver then keeps no image between renders.
+    pub fn release_uploads(&mut self) {
+        self.image_cache.release_uploads();
+    }
+
     /// Resolves late bound resources and packs an encoding. Returns the packed
     /// layout and computed ramp data.
     pub fn resolve<'a>(
@@ -397,6 +405,9 @@ impl Resolver {
             }
         }
         self.glyphs.clear();
+        // rinch-patch: the images are patched in; keeping them to the next
+        // resolve with images kept this scene's pixels alive until then.
+        self.pending_images = Vec::new();
         layout.n_draw_objects = layout.n_paths;
         assert_eq!(buffer_size, data.len());
         (layout, self.ramp_cache.ramps(), self.image_cache.images())
@@ -653,4 +664,43 @@ fn size_to_words(byte_size: usize) -> u32 {
 
 fn align_up(len: usize, alignment: u32) -> usize {
     len + (len.wrapping_neg() & (alignment as usize - 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Resolver;
+    use crate::Encoding;
+    use peniko::{Blob, ImageAlphaType, ImageBrush, ImageData, ImageFormat};
+    use std::sync::Arc;
+
+    /// rinch-patch: once a render has recorded its uploads, the resolver
+    /// holds none of the scene's images, so a dropped image's pixels are
+    /// freed with the renderer alive; drawn again unchanged, it is not
+    /// uploaded again (the atlas keeps its place by blob id).
+    #[test]
+    fn a_resolved_image_is_not_kept() {
+        let pixels = Arc::new(vec![7_u8; 4 * 4 * 4]);
+        let image = ImageData {
+            data: Blob::new(pixels.clone()),
+            format: ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::Alpha,
+            width: 4,
+            height: 4,
+        };
+        let mut resolver = Resolver::new();
+        let mut packed = Vec::new();
+        for uploads in [1, 0] {
+            let mut encoding = Encoding::new();
+            encoding.encode_image(&ImageBrush::new(image.clone()), 1.0);
+            let (_, _, images) = resolver.resolve(&encoding, &mut packed);
+            assert_eq!(images.images.len(), uploads);
+            resolver.release_uploads();
+        }
+        drop(image);
+        assert_eq!(
+            Arc::strong_count(&pixels),
+            1,
+            "the resolver kept the pixels"
+        );
+    }
 }

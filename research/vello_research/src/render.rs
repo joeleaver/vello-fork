@@ -205,6 +205,9 @@ impl Render {
         for image in images.images {
             recording.write_image(image_atlas, image.1, image.2, image.0.clone());
         }
+        // rinch-patch: the recording holds what it uploads; the resolver
+        // keeps no image past this render.
+        resolver.release_uploads();
         let cpu_config =
             RenderConfig::new(&layout, params.width, params.height, &params.base_color);
         let cpu_config = match (self.bump_limit, self.bump_sizes) {
