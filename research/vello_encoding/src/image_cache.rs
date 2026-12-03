@@ -31,9 +31,12 @@ pub struct Images<'a> {
     pub images: &'a [(ImageData, u32, u32)],
 }
 
-#[derive(Clone)]
+/// An image's place in the atlas. rinch-patch: it does not keep the image
+/// (upstream kept an `ImageData`, so every image the atlas ever drew stayed
+/// alive for as long as it was resident, up to 256 MiB of pixels behind an
+/// 8192x8192 atlas, freed only with the renderer). The pixels an upload needs
+/// come from the image the scene draws, passed to [`ImageCache::get_or_insert`].
 struct ResidentImage {
-    image: ImageData,
     alloc_id: AllocId,
     x: u32,
     y: u32,
@@ -52,9 +55,14 @@ pub(crate) struct ImageCache {
     /// This is exposed through [`Images::evicted`] for renderer-side debug logging, and also
     /// prevents repeated stale-eviction scans during the same resolve pass.
     evicted_in_resolve: usize,
-    /// Map from image blob id to atlas residency.
+    /// Map from image blob id to atlas residency. A blob's id is never reused
+    /// (peniko takes it from a global counter), so an entry whose blob has
+    /// been dropped is never matched again: it only holds atlas space until
+    /// [`Self::evict_stale_entries`] or a growth of the atlas takes it.
     map: HashMap<u64, ResidentImage>,
-    /// Images that must be uploaded in the current resolve pass, with atlas locations.
+    /// Images that must be uploaded in the current resolve pass, with atlas
+    /// locations. rinch-patch: emptied by [`Self::release_uploads`] once the
+    /// renderer has recorded the writes, so it holds no image between renders.
     images: Vec<(ImageData, u32, u32)>,
 }
 
@@ -119,16 +127,30 @@ impl ImageCache {
         }
     }
 
+    /// Drops the uploads [`Self::images`] reported, once the renderer has
+    /// recorded them. rinch-patch: they used to stay until the next resolve
+    /// that had images, keeping the last uploaded images alive in between.
+    pub(crate) fn release_uploads(&mut self) {
+        self.images = Vec::new();
+    }
+
+    /// Doubles the atlas. rinch-patch: the atlas starts empty at the new size
+    /// (upstream repacked every resident image into it, marked each dirty, and
+    /// re-uploaded it from the pixels the entry kept). The renderer replaces
+    /// the atlas texture with an empty one of the new size, so every image had
+    /// to be uploaded again anyway: the current scene's images are, as the
+    /// resolver restarts its pass over them, and any other image is uploaded
+    /// when a later scene draws it, at the same cost as a dirty one.
     pub(crate) fn bump_size(&mut self) -> bool {
-        let mut new_size = self.atlas.size().width * 2;
-        while new_size <= self.max_size {
-            if self.repack_to_size(new_size) {
-                self.images.clear();
-                return true;
-            }
-            new_size *= 2;
+        let new_size = self.atlas.size().width * 2;
+        if new_size > self.max_size {
+            return false;
         }
-        false
+        self.evicted_in_resolve += self.map.len();
+        self.atlas = AtlasAllocator::new(size2(new_size, new_size));
+        self.map.clear();
+        self.images.clear();
+        true
     }
 
     pub(crate) fn get_or_insert(&mut self, image: &ImageData) -> Option<(u32, u32)> {
@@ -139,8 +161,9 @@ impl ImageCache {
                 if resident.last_used_generation != self.generation {
                     resident.last_used_generation = self.generation;
                     if resident.dirty {
-                        self.images
-                            .push((resident.image.clone(), resident.x, resident.y));
+                        // The same blob id is the same bytes: a `Blob` is
+                        // immutable, and its id is never given to another.
+                        self.images.push((image.clone(), resident.x, resident.y));
                     }
                 }
                 Some(xy)
@@ -152,7 +175,6 @@ impl ImageCache {
                 let x = alloc.rectangle.min.x as u32;
                 let y = alloc.rectangle.min.y as u32;
                 let resident = ResidentImage {
-                    image: image.clone(),
                     alloc_id: alloc.id,
                     x,
                     y,
@@ -200,29 +222,6 @@ impl ImageCache {
             self.evicted_in_resolve += 1;
         }
         self.evicted_in_resolve != 0
-    }
-
-    fn repack_to_size(&mut self, size: i32) -> bool {
-        let mut atlas = AtlasAllocator::new(size2(size, size));
-        let mut entries: Vec<_> = self.map.iter().collect();
-        entries.sort_by_key(|(id, _)| *id);
-        let mut map = HashMap::with_capacity(self.map.len());
-        for (id, resident) in entries {
-            let Some(alloc) =
-                atlas.allocate(size2(resident.image.width as _, resident.image.height as _))
-            else {
-                return false;
-            };
-            let mut resident = resident.clone();
-            resident.alloc_id = alloc.id;
-            resident.x = alloc.rectangle.min.x as u32;
-            resident.y = alloc.rectangle.min.y as u32;
-            resident.dirty = true;
-            map.insert(*id, resident);
-        }
-        self.atlas = atlas;
-        self.map = map;
-        true
     }
 }
 
@@ -385,16 +384,83 @@ mod tests {
     }
 
     #[test]
-    fn failed_repack_leaves_existing_residency_unchanged() {
+    fn failed_growth_leaves_existing_residency_unchanged() {
         let mut cache = ImageCache::new_with_sizes(16, 16);
         let image = image(1, 12, 12);
 
         cache.begin_resolve();
         let xy = cache.get_or_insert(&image).unwrap();
 
-        assert!(!cache.repack_to_size(8));
+        assert!(!cache.bump_size());
         assert_eq!(cache.atlas.size().width, 16);
         assert_eq!(cache.get_or_insert(&image), Some(xy));
         assert_eq!(cache.map.len(), 1);
+    }
+
+    /// rinch-patch: a grown atlas starts empty (its texture does), and an
+    /// image is uploaded again from the image drawn, as a new one.
+    #[test]
+    fn growth_empties_the_atlas() {
+        let mut cache = ImageCache::new_with_sizes(16, 64);
+        let image_a = image(1, 12, 12);
+        cache.begin_resolve();
+        assert!(cache.get_or_insert(&image_a).is_some());
+        cache.finish_resolve();
+
+        assert!(cache.bump_size());
+        assert_eq!(cache.atlas.size().width, 32);
+        assert!(cache.map.is_empty());
+        assert!(cache.images.is_empty());
+        assert_eq!(cache.images().evicted, 1);
+
+        cache.begin_resolve();
+        assert!(cache.get_or_insert(&image_a).is_some());
+        assert_eq!(cache.images.len(), 1);
+        assert_eq!(cache.images[0].0.data.id(), image_a.data.id());
+    }
+
+    /// rinch-patch: the cache keeps no image it drew: neither in its
+    /// residency nor, after `release_uploads`, in its uploads; resident,
+    /// marked dirty and drawn again, the image is uploaded from the one drawn.
+    #[test]
+    fn the_cache_holds_no_pixels() {
+        let pixels = Arc::new(vec![3_u8; 8 * 8 * 4]);
+        let drawn = |pixels: &Arc<Vec<u8>>| ImageData {
+            data: Blob::new(pixels.clone()),
+            format: ImageFormat::Rgba8,
+            width: 8,
+            height: 8,
+            alpha_type: ImageAlphaType::Alpha,
+        };
+        let mut cache = ImageCache::new_with_sizes(32, 64);
+        let image = drawn(&pixels);
+        cache.begin_resolve();
+        let xy = cache.get_or_insert(&image).unwrap();
+        cache.finish_resolve();
+        cache.release_uploads();
+        drop(image);
+        assert_eq!(Arc::strong_count(&pixels), 1, "the atlas kept the pixels");
+
+        // Another image over the same pixels is another blob: a new entry.
+        let again = drawn(&pixels);
+        cache.mark_dirty(&again);
+        cache.begin_resolve();
+        assert_ne!(cache.get_or_insert(&again), None);
+        assert_eq!(cache.map.len(), 2);
+        assert_eq!(cache.images.len(), 1);
+        cache.finish_resolve();
+        cache.release_uploads();
+
+        // The same blob marked dirty uploads the image passed in.
+        cache.mark_dirty(&again);
+        cache.begin_resolve();
+        let again_xy = cache.get_or_insert(&again).unwrap();
+        assert_ne!(again_xy, xy);
+        assert_eq!(cache.images.len(), 1);
+        assert_eq!(cache.images[0].0.data.id(), again.data.id());
+        cache.finish_resolve();
+        cache.release_uploads();
+        drop(again);
+        assert_eq!(Arc::strong_count(&pixels), 1);
     }
 }
