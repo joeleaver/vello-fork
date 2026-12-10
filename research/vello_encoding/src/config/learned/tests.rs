@@ -449,10 +449,7 @@ fn a_sparse_scene_past_its_floor_does_not_lift_a_dense_scene() {
     let dense = layout(20_000, 40);
     let rule = BumpSizes::initial(&dense, 0, 1280, 800, u64::MAX);
     let given = p.frame_sizes(&dense, 0, 1280, 800, u64::MAX);
-    assert!(
-        given.lines <= rule.lines,
-        "{} > {}",
-        given.lines,
-        rule.lines
-    );
+    // Its rule, no more (the sparse ratio) and no less (the part of a
+    // ceiling past a rule never takes it under the rule).
+    assert_eq!(given.lines, rule.lines);
 }
