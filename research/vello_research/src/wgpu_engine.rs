@@ -934,7 +934,7 @@ impl WgpuEngine {
         profiler.resolve_queries(&mut encoder);
         queue.submit(Some(encoder.finish()));
         // A cached group would keep a buffer the pool let go alive: start the cache afresh when
-        // that happens (once per new high-water mark of a growing buffer).
+        // that happens (once each time a bump buffer is resized).
         if std::mem::take(&mut self.pool.released) {
             self.bind_groups.groups.clear();
         }
@@ -1163,9 +1163,10 @@ impl BindMap {
 const SIZE_CLASS_BITS: u32 = 1;
 
 /// Whether a new buffer `new` makes the pooled `kept` dead: the same label and
-/// usage at a smaller size.
+/// usage at another size, smaller after the buffer grew, larger after it
+/// shrank.
 fn supersedes(new: &BufferProperties, kept: &BufferProperties) -> bool {
-    kept.name == new.name && kept.usages == new.usages && kept.size < new.size
+    kept.name == new.name && kept.usages == new.usages && kept.size != new.size
 }
 
 impl ResourcePool {
@@ -1188,9 +1189,9 @@ impl ResourcePool {
         {
             return buf;
         }
-        // A buffer that only grows (`GROWING_BUFFERS`) is never asked for at
-        // its old sizes again: release those.
-        if crate::render::GROWING_BUFFERS.contains(&name) {
+        // A bump buffer (`BUMP_BUFFERS`) is asked for at one size at a
+        // time, so it is never asked for at its old size again: release it.
+        if crate::render::BUMP_BUFFERS.contains(&name) {
             let before = self.bufs.len();
             self.bufs.retain(|kept, _| !supersedes(&props, kept));
             self.released |= self.bufs.len() != before;
@@ -1518,7 +1519,7 @@ mod pool_tests {
     }
 
     #[test]
-    fn a_grown_buffer_supersedes_only_its_own_smaller_sizes() {
+    fn a_resized_buffer_supersedes_only_its_own_other_sizes() {
         let new = props(4 << 20, "vello.ptcl_buf");
         assert!(supersedes(&new, &props(2 << 20, "vello.ptcl_buf")));
         assert!(
@@ -1526,8 +1527,8 @@ mod pool_tests {
             "same size"
         );
         assert!(
-            !supersedes(&new, &props(8 << 20, "vello.ptcl_buf")),
-            "larger"
+            supersedes(&new, &props(8 << 20, "vello.ptcl_buf")),
+            "larger: the buffer shrank"
         );
         assert!(
             !supersedes(&new, &props(2 << 20, "vello.lines_buf")),
@@ -1541,9 +1542,9 @@ mod pool_tests {
     }
 
     #[test]
-    fn the_growing_buffers_are_the_bump_buffers_sized_by_high_water() {
+    fn the_bump_buffers_are_those_sized_by_the_bump_policy() {
         assert_eq!(
-            crate::render::GROWING_BUFFERS,
+            crate::render::BUMP_BUFFERS,
             [
                 "vello.tile_buf",
                 "vello.segments_buf",
