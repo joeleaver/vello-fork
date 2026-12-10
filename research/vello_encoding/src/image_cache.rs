@@ -13,8 +13,7 @@ use std::collections::hash_map::Entry;
 /// (the rinch mem-probe's `monitor` scene uses 63 KiB of it). A scene that
 /// needs more grows it within the same resolve ([`ImageCache::bump_size`]:
 /// doubling, the scene's images uploaded again), so a larger need costs one
-/// re-upload per doubling, never a frame. With the allocator's 4 MiB blocks
-/// this took the monitor scene from 75.3 to 69.7 MiB of VRAM.
+/// re-upload per doubling, never a frame.
 const DEFAULT_ATLAS_SIZE: i32 = 256;
 const MAX_ATLAS_SIZE: i32 = 8192;
 /// How many resolves an image must have gone unused before its atlas space can
