@@ -6,7 +6,15 @@ use peniko::ImageData;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
-const DEFAULT_ATLAS_SIZE: i32 = 1024;
+/// The atlas's first side length. rinch-patch: 256 (upstream 1024). The atlas
+/// is an Rgba8 texture, so 1024 held 4 MiB of VRAM from the first frame even
+/// for an app that draws no image; 256 holds 256 KiB. rinch draws its glyphs
+/// as alpha-mask images here, and a small app's glyphs fit 256 with room left
+/// (the rinch mem-probe's `monitor` scene uses 63 KiB of it). A scene that
+/// needs more grows it within the same resolve ([`ImageCache::bump_size`]:
+/// doubling, the scene's images uploaded again), so a larger need costs one
+/// re-upload per doubling, never a frame.
+const DEFAULT_ATLAS_SIZE: i32 = 256;
 const MAX_ATLAS_SIZE: i32 = 8192;
 /// How many resolves an image must have gone unused before its atlas space can
 /// be taken for an image that does not fit. rinch-patch: 0, i.e. any image the
@@ -240,6 +248,24 @@ mod tests {
             height,
             alpha_type: ImageAlphaType::Alpha,
         }
+    }
+
+    #[test]
+    fn the_first_atlas_is_256_and_grows_to_the_maximum() {
+        let mut cache = ImageCache::new();
+        assert_eq!(cache.atlas.size().width, 256);
+        assert_eq!(cache.images_without_uploads().width, 256);
+        // A 300x300 image does not fit the first atlas; one doubling takes it.
+        let big = image(1, 300, 300);
+        cache.begin_resolve();
+        assert!(!cache.can_fit_image(&big));
+        assert!(cache.get_or_insert(&big).is_none());
+        assert!(cache.bump_size());
+        assert_eq!(cache.atlas.size().width, 512);
+        assert!(cache.get_or_insert(&big).is_some());
+        // Doubling stops at MAX_ATLAS_SIZE.
+        while cache.bump_size() {}
+        assert_eq!(cache.atlas.size().width, MAX_ATLAS_SIZE);
     }
 
     #[test]
