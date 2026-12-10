@@ -1186,7 +1186,7 @@ mod bind_group_cache_tests {
     }
 
     /// Consecutive dispatches share one compute pass. wgpu-core records every compute pass into
-    /// command buffers of its own, and a Vulkan driver keeps command-stream memory for each:
+    /// command buffers of its own, and RADV keeps command-stream memory for each:
     /// with a pass per dispatch, RADV held about 22 MiB of them in a long-running rinch window
     /// (rinch #2688). A pass ends only where a copy or a clear needs the encoder.
     #[test]
@@ -1231,6 +1231,8 @@ mod bind_group_cache_tests {
         // Two commands between a frame's dispatches need the encoder, so each ends the pass it
         // falls in: the clear of the bump buffer where a dispatch first binds it, and the copy of
         // the bump buffer that `check_frames` reads back. A pass per dispatch took 15.
+        // Every dispatch was counted into a pass `Encoding` began.
+        assert!(passes >= 1, "{dispatches} dispatches in no compute pass");
         assert!(
             passes <= 3,
             "{dispatches} dispatches took {passes} compute passes"

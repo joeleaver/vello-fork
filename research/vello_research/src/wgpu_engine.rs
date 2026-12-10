@@ -1458,13 +1458,14 @@ impl<'a> TransientBindMap<'a> {
 /// between them inside the pass. A pass is ended only when a command needs the
 /// encoder itself (a copy, a clear, a render pass). wgpu-core records each
 /// compute pass into a command buffer of its own, plus one before it for the
-/// pass's barriers, and a Vulkan driver keeps command-stream memory for every
-/// command buffer it has recorded: one pass per dispatch, as this engine used
-/// to open, held about 22 MiB of RADV command streams in a long-running app
-/// (rinch #2688).
+/// pass's barriers, and RADV (Mesa's Vulkan driver for AMD) keeps
+/// command-stream memory for every command buffer it has recorded: one pass
+/// per dispatch, as this engine used to open, held about 22 MiB of them in a
+/// long-running app (rinch #2688).
 struct Encoding {
-    encoder: CommandEncoder,
+    // The pass is declared first so that it is dropped (ended) before the encoder.
     pass: Option<ComputePass<'static>>,
+    encoder: CommandEncoder,
     /// Compute passes begun on this encoder.
     passes_begun: u64,
 }
@@ -1472,8 +1473,8 @@ struct Encoding {
 impl Encoding {
     fn new(encoder: CommandEncoder) -> Self {
         Self {
-            encoder,
             pass: None,
+            encoder,
             passes_begun: 0,
         }
     }
