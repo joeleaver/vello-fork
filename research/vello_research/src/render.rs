@@ -23,13 +23,15 @@ const LINES_BUF: &str = "vello.lines_buf";
 const SEG_COUNTS_BUF: &str = "vello.seg_counts_buf";
 const BLEND_SPILL_BUF: &str = "vello.blend_spill";
 
-/// The bump buffers whose size only ever grows for a renderer: each is
-/// exactly its [`BumpSizes`](vello_encoding::BumpSizes) entry, which is a
-/// high-water mark. So once one is created at a new size, the engine's pool
-/// drops the smaller ones of that label, which no frame asks for again.
-/// (`bin_data` is not one: its size adds the scene's binning info.)
+/// The bump buffers a renderer asks for at one size at a time: each is
+/// exactly its [`BumpSizes`](vello_encoding::BumpSizes) entry, which the
+/// renderer's [`BumpPolicy`](vello_encoding::BumpPolicy) keeps at a high-water
+/// mark that only grows until it decides to shrink it. So once one is created
+/// at a new size, the engine's pool drops that label's other sizes, which no
+/// frame asks for again. (`bin_data` is not one: its size adds the scene's
+/// binning info.)
 #[cfg(feature = "wgpu")]
-pub(crate) const GROWING_BUFFERS: [&str; 6] = [
+pub(crate) const BUMP_BUFFERS: [&str; 6] = [
     TILE_BUF,
     SEGMENTS_BUF,
     PTCL_BUF,
@@ -40,16 +42,15 @@ pub(crate) const GROWING_BUFFERS: [&str; 6] = [
 
 /// State for a render in progress.
 pub struct Render {
-    /// The least the bump-allocated buffers are given (a renderer grows it
-    /// after a frame overflowed them); `None` is Vello's own sizes.
+    /// The least the bump-allocated buffers are given, where the frame's
+    /// counters are not read back: Vello's sizes, raised to this. `None` is
+    /// Vello's own sizes.
     pub(crate) bump_sizes: Option<vello_encoding::BumpSizes>,
     /// `Some` when the frame's counters are read back: the buffers are then
-    /// sized from the target and the scene ([`BumpSizes::initial`], at least
-    /// `bump_sizes`), and no larger than this, the device's largest storage
-    /// binding. `None` keeps Vello's sizes, raised to `bump_sizes`.
-    ///
-    /// [`BumpSizes::initial`]: vello_encoding::BumpSizes::initial
-    pub(crate) bump_limit: Option<u64>,
+    /// sized exactly, by the renderer's policy (the rules' sizes from the
+    /// target and the scene, or what its frames needed), and no larger than
+    /// the limit beside it, the device's largest storage binding.
+    pub(crate) bump_policy: Option<(vello_encoding::BumpPolicy, u64)>,
     /// The GPU config the coarse recording was made with, so the bump
     /// counters read back after it can be judged against its sizes.
     pub(crate) gpu_config: Option<vello_encoding::ConfigUniform>,
@@ -122,7 +123,7 @@ impl Render {
     pub fn new() -> Self {
         Self {
             bump_sizes: None,
-            bump_limit: None,
+            bump_policy: None,
             gpu_config: None,
             fine_wg_count: None,
             fine_resources: None,
@@ -210,17 +211,15 @@ impl Render {
         resolver.release_uploads();
         let cpu_config =
             RenderConfig::new(&layout, params.width, params.height, &params.base_color);
-        let cpu_config = match (self.bump_limit, self.bump_sizes) {
-            (Some(max_bytes), min) => {
-                let sizes = vello_encoding::BumpSizes::initial(
+        let cpu_config = match (self.bump_policy, self.bump_sizes) {
+            (Some((policy, max_bytes)), _) => {
+                cpu_config.with_exact_bump_sizes(&policy.frame_sizes(
                     &layout,
                     encoding.max_open_clips,
                     params.width,
                     params.height,
                     max_bytes,
-                )
-                .at_least(min.unwrap_or_default());
-                cpu_config.with_exact_bump_sizes(&sizes)
+                ))
             }
             (None, Some(min)) => cpu_config.with_bump_sizes(&min),
             (None, None) => cpu_config,

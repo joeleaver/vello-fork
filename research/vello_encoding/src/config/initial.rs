@@ -82,15 +82,11 @@ impl BumpSizes {
     /// The sizes a frame of a `width`x`height` target drawing the resolved
     /// scene `layout`, whose clips and layers nest `clip_depth` deep at most
     /// ([`Encoding::max_open_clips`](crate::Encoding::max_open_clips)),
-    /// starts with, before its counters say what it needed.
+    /// starts with, before its counters say what it needed: [`Self::by_rule`]
+    /// held between each rule's floor and cap.
     ///
     /// No buffer passes `max_bytes`, the device's largest storage binding,
     /// nor does the engine's pool take one past it by rounding it up.
-    ///
-    /// The path tag count stands for the scene's path segments: it is a few
-    /// more (each path has a marker tag), and unlike the encoding's own count
-    /// it includes the outlines of glyph runs, which are only added when the
-    /// scene is resolved.
     pub fn initial(
         layout: &Layout,
         clip_depth: u32,
@@ -98,6 +94,31 @@ impl BumpSizes {
         height: u32,
         max_bytes: u64,
     ) -> Self {
+        let rule = Self::by_rule(layout, clip_depth, width, height);
+        Self {
+            lines: rule.lines.max(LINES_FLOOR),
+            binning: rule.binning.clamp(BINNING_FLOOR, BINNING_CAP),
+            tiles: rule.tiles.max(TILES_FLOOR),
+            seg_counts: rule.seg_counts.max(SEGMENTS_FLOOR),
+            segments: rule.segments.max(SEGMENTS_FLOOR),
+            blend: rule.blend.clamp(BLEND_FLOOR, BLEND_CAP),
+            ptcl: rule.ptcl,
+        }
+        .capped(layout, max_bytes)
+    }
+
+    /// What each rule gives a `width`x`height` target drawing `layout`, nested
+    /// `clip_depth` deep, before its floor and cap: the rule's own unit of the
+    /// scene (path tags, target tiles, draw objects by bins) times its
+    /// constant. [`BumpPolicy`](super::BumpPolicy) measures a renderer's need
+    /// per this unit, which unlike [`Self::initial`] keeps following the
+    /// scene where a floor or cap holds the size still.
+    ///
+    /// The path tag count stands for the scene's path segments: it is a few
+    /// more (each path has a marker tag), and unlike the encoding's own count
+    /// it includes the outlines of glyph runs, which are only added when the
+    /// scene is resolved.
+    pub fn by_rule(layout: &Layout, clip_depth: u32, width: u32, height: u32) -> Self {
         let width_in_tiles = width.div_ceil(TILE_WIDTH);
         let height_in_tiles = height.div_ceil(TILE_HEIGHT);
         let tiles = width_in_tiles.saturating_mul(height_in_tiles);
@@ -105,50 +126,69 @@ impl BumpSizes {
             .div_ceil(BIN_TILES)
             .saturating_mul(height_in_tiles.div_ceil(BIN_TILES));
         let tags = layout.path_tags_size();
-        let max_bytes = pool_size_class_below(max_bytes.min(u32::MAX as u64));
-        let cap = |len: u32, elem_bytes: usize| len.min((max_bytes / elem_bytes as u64) as u32);
         let segments = SEGMENTS_PER_PATH_TAG
             .saturating_mul(tags)
-            .saturating_add(SEGMENTS_PER_TARGET_TILE.saturating_mul(tiles))
-            .max(SEGMENTS_FLOOR);
+            .saturating_add(SEGMENTS_PER_TARGET_TILE.saturating_mul(tiles));
         Self {
-            lines: cap(
-                LINES_PER_PATH_TAG.saturating_mul(tags).max(LINES_FLOOR),
-                size_of::<LineSoup>(),
-            ),
-            binning: cap(
-                layout
-                    .n_draw_objects
-                    .saturating_mul(bins)
-                    .clamp(BINNING_FLOOR, BINNING_CAP),
-                size_of::<u32>(),
-            )
-            .min(
+            lines: LINES_PER_PATH_TAG.saturating_mul(tags),
+            binning: layout.n_draw_objects.saturating_mul(bins),
+            tiles: layout
+                .n_paths
+                .min(TILES_PER_TARGET_TILE)
+                .saturating_mul(tiles),
+            seg_counts: segments,
+            segments,
+            blend: clip_depth
+                .saturating_sub(BLEND_STACK_SPLIT)
+                .saturating_mul(BLEND_WORDS_PER_SPILLED_LAYER)
+                .saturating_mul(tiles),
+            ptcl: PTCL_WORDS_PER_TARGET_TILE.saturating_mul(tiles),
+        }
+    }
+
+    /// The most any recorded frame needed (the calibration below), in the
+    /// units of each rule: `rule` ([`Self::by_rule`]) over the margin the
+    /// rule is pinned to leave (`recorded_frames_fit_with_the_stated_margins`).
+    /// A learned size is never less ([`BumpPolicy`](super::BumpPolicy)), so a
+    /// scene no denser than those recorded never overflows one, whatever a
+    /// renderer drew before it. Binning's rule is an exact bound with no
+    /// margin, and blend's is not learned: both stay.
+    #[must_use]
+    pub fn most_recorded(rule: Self) -> Self {
+        let part = |len: u32, num: u64, den: u64| (u64::from(len) * num).div_ceil(den) as u32;
+        Self {
+            // 2.2.
+            lines: part(rule.lines, 5, 11),
+            binning: rule.binning,
+            // 2.
+            tiles: part(rule.tiles, 1, 2),
+            // 3.
+            seg_counts: part(rule.seg_counts, 1, 3),
+            segments: part(rule.segments, 1, 3),
+            blend: rule.blend,
+            // 4.5.
+            ptcl: part(rule.ptcl, 2, 9),
+        }
+    }
+
+    /// These sizes with none past `max_bytes`, the device's largest storage
+    /// binding, once the engine's pool rounds it up, and the binning space
+    /// leaving room in `bin_data` for the info `layout` puts before it.
+    #[must_use]
+    pub fn capped(self, layout: &Layout, max_bytes: u64) -> Self {
+        let max_bytes = pool_size_class_below(max_bytes.min(u32::MAX as u64));
+        let cap = |len: u32, elem_bytes: usize| len.min((max_bytes / elem_bytes as u64) as u32);
+        Self {
+            lines: cap(self.lines, size_of::<LineSoup>()),
+            binning: cap(self.binning, size_of::<u32>()).min(
                 ((max_bytes / size_of::<u32>() as u64) as u32)
                     .saturating_sub(layout.bin_data_start),
             ),
-            tiles: cap(
-                layout
-                    .n_paths
-                    .min(TILES_PER_TARGET_TILE)
-                    .saturating_mul(tiles)
-                    .max(TILES_FLOOR),
-                size_of::<Tile>(),
-            ),
-            seg_counts: cap(segments, size_of::<SegmentCount>()),
-            segments: cap(segments, size_of::<PathSegment>()),
-            blend: cap(
-                clip_depth
-                    .saturating_sub(BLEND_STACK_SPLIT)
-                    .saturating_mul(BLEND_WORDS_PER_SPILLED_LAYER)
-                    .saturating_mul(tiles)
-                    .clamp(BLEND_FLOOR, BLEND_CAP),
-                size_of::<u32>(),
-            ),
-            ptcl: cap(
-                PTCL_WORDS_PER_TARGET_TILE.saturating_mul(tiles),
-                size_of::<u32>(),
-            ),
+            tiles: cap(self.tiles, size_of::<Tile>()),
+            seg_counts: cap(self.seg_counts, size_of::<SegmentCount>()),
+            segments: cap(self.segments, size_of::<PathSegment>()),
+            blend: cap(self.blend, size_of::<u32>()),
+            ptcl: cap(self.ptcl, size_of::<u32>()),
         }
     }
 }
@@ -276,6 +316,22 @@ mod tests {
         ptcl_dynamic: u32,
     }
 
+    impl Recorded {
+        /// What the frame needed, the command list's static part included.
+        fn need(&self) -> BumpSizes {
+            let tiles = self.width.div_ceil(16) * self.height.div_ceil(16);
+            BumpSizes {
+                lines: self.lines,
+                binning: self.binning,
+                tiles: self.tiles,
+                seg_counts: self.seg_counts,
+                segments: self.seg_counts,
+                blend: 0,
+                ptcl: 64 * tiles + self.ptcl_dynamic,
+            }
+        }
+    }
+
     /// The curve-heavy scene at each size, and the window of floating panels
     /// that needs the most tiles per target tile.
     const RECORDED: [Recorded; 4] = [
@@ -347,6 +403,111 @@ mod tests {
             fits(s.segments, r.seg_counts, 3.0, "segments");
             fits(s.seg_counts, r.seg_counts, 3.0, "seg_counts");
             fits(s.binning, r.binning, 1.0, "binning");
+        }
+    }
+
+    /// The most recorded per rule unit holds every recorded frame: a learned
+    /// size, never less, holds them whatever the renderer learned first.
+    #[test]
+    fn the_most_recorded_holds_every_recorded_frame() {
+        for r in &RECORDED {
+            let rule = BumpSizes::by_rule(&layout(r.segments, r.paths), 0, r.width, r.height);
+            let m = BumpSizes::most_recorded(rule);
+            let tiles = r.width.div_ceil(16) * r.height.div_ceil(16);
+            for (have, need, what) in [
+                (m.lines, r.lines, "lines"),
+                (m.binning, r.binning, "binning"),
+                (m.tiles, r.tiles, "tiles"),
+                (m.segments, r.seg_counts, "segments"),
+                (m.seg_counts, r.seg_counts, "seg_counts"),
+                (m.ptcl, 64 * tiles + r.ptcl_dynamic, "ptcl"),
+            ] {
+                assert!(
+                    have >= need,
+                    "{}x{} {what}: {have} < {need}",
+                    r.width,
+                    r.height
+                );
+            }
+        }
+    }
+
+    /// Each recorded frame, once a renderer has learned it: given at least
+    /// twice what it needed, or the rule where that is less.
+    #[test]
+    fn recorded_frames_fit_their_learned_sizes_with_the_margin() {
+        use super::super::BumpPolicy;
+        use super::super::learned::tests::{counters, frame};
+        for r in &RECORDED {
+            let l = layout(r.segments, r.paths);
+            let need = r.need();
+            let mut p = BumpPolicy::default();
+            for _ in 0..400 {
+                let given = p.frame_sizes(&l, 0, r.width, r.height, u64::MAX);
+                p.given(given);
+                let g = frame(&l, r.width, r.height, &given);
+                let seen = p.observe(&g, &counters(&g, &need), 0, u64::MAX);
+                assert_eq!(seen, super::super::Observed::Fitted);
+            }
+            assert!(p.learning());
+            let rule = BumpSizes::initial(&l, 0, r.width, r.height, u64::MAX);
+            let s = p.frame_sizes(&l, 0, r.width, r.height, u64::MAX);
+            for (have, need, rule, what) in [
+                (s.lines, need.lines, rule.lines, "lines"),
+                (s.binning, need.binning, rule.binning, "binning"),
+                (s.tiles, need.tiles, rule.tiles, "tiles"),
+                (s.segments, need.segments, rule.segments, "segments"),
+                (s.seg_counts, need.seg_counts, rule.seg_counts, "seg_counts"),
+                (s.ptcl, need.ptcl, rule.ptcl, "ptcl"),
+            ] {
+                assert!(
+                    have >= rule.min(need * 2) && have <= rule,
+                    "{}x{} {what}: have {have}, need {need}, rule {rule}",
+                    r.width,
+                    r.height
+                );
+            }
+        }
+    }
+
+    /// A renderer that learned a sparse scene, then given a recorded one as
+    /// large in paths and segments (a sudden density jump: a paste, an
+    /// image, a chart), fits it in its first frame: a learned size is never
+    /// below the most recorded.
+    #[test]
+    fn a_recorded_frame_after_a_sparse_one_fits_its_first_frame() {
+        use super::super::learned::tests::{counters, frame};
+        use super::super::{BumpPolicy, Observed};
+        for r in &RECORDED {
+            let l = layout(r.segments, r.paths);
+            let need = r.need();
+            let sparse = BumpSizes {
+                lines: need.lines / 8,
+                binning: need.binning / 8,
+                tiles: need.tiles / 8,
+                seg_counts: need.seg_counts / 8,
+                segments: need.segments / 8,
+                blend: 0,
+                ptcl: need.ptcl / 4,
+            };
+            let mut p = BumpPolicy::default();
+            let draw = |p: &mut BumpPolicy, need: &BumpSizes| {
+                let given = p.frame_sizes(&l, 0, r.width, r.height, u64::MAX);
+                p.given(given);
+                let g = frame(&l, r.width, r.height, &given);
+                p.observe(&g, &counters(&g, need), 0, u64::MAX)
+            };
+            for _ in 0..400 {
+                assert_eq!(draw(&mut p, &sparse), Observed::Fitted);
+            }
+            assert!(p.learning());
+            assert_eq!(
+                draw(&mut p, &need),
+                Observed::Fitted,
+                "{}x{}",
+                r.width,
+                r.height
+            );
         }
     }
 }
