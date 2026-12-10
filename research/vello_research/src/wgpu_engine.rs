@@ -8,8 +8,9 @@ use std::collections::{HashMap, HashSet};
 
 use wgpu::{
     BindGroup, BindGroupLayout, Buffer, BufferUsages, CommandEncoder, CommandEncoderDescriptor,
-    ComputePassDescriptor, ComputePipeline, Device, PipelineCache, PipelineCompilationOptions,
-    Queue, Texture, TextureAspect, TextureUsages, TextureView, TextureViewDimension,
+    ComputePass, ComputePassDescriptor, ComputePipeline, Device, PipelineCache,
+    PipelineCompilationOptions, Queue, Texture, TextureAspect, TextureUsages, TextureView,
+    TextureViewDimension,
 };
 
 use crate::{
@@ -72,6 +73,17 @@ pub(crate) struct WgpuEngine {
     pub(crate) image_overrides: HashMap<u64, wgpu::TexelCopyTextureInfoBase<Texture>>,
     pipeline_cache: Option<PipelineCache>,
     pub(crate) bind_groups: BindGroupCache,
+    /// How many GPU dispatches and compute passes the recordings run so far encoded.
+    pub(crate) encoded: EncodedCounts,
+}
+
+/// What [`WgpuEngine::run_recording`] encoded, summed over its calls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct EncodedCounts {
+    /// Dispatches recorded on the GPU (direct and indirect).
+    pub(crate) dispatches: u64,
+    /// Compute passes begun.
+    pub(crate) compute_passes: u64,
 }
 
 /// Bind groups made by earlier recordings, keyed by the layout and the exact resources they bind
@@ -543,10 +555,11 @@ impl WgpuEngine {
         let mut free_images: HashSet<ResourceId> = HashSet::default();
         let mut transient_map = TransientBindMap::new(external_resources);
 
-        let mut encoder =
-            device.create_command_encoder(&CommandEncoderDescriptor { label: Some(label) });
+        let mut encoding = Encoding::new(
+            device.create_command_encoder(&CommandEncoderDescriptor { label: Some(label) }),
+        );
         #[cfg(feature = "wgpu-profiler")]
-        let query = profiler.begin_query(label, &mut encoder);
+        let query = profiler.begin_query(label, encoding.encoder());
         for command in &recording.commands {
             match command {
                 Command::Upload(buf_proxy, bytes) => {
@@ -637,7 +650,7 @@ impl WgpuEngine {
                         .block_copy_size(None)
                         .expect("ImageFormat must have a valid block size");
                     if let Some(overrider) = self.image_overrides.get(&image.data.id()) {
-                        encoder.copy_texture_to_texture(
+                        encoding.encoder().copy_texture_to_texture(
                             wgpu::TexelCopyTextureInfo {
                                 texture: &overrider.texture,
                                 mip_level: overrider.mip_level,
@@ -715,15 +728,15 @@ impl WgpuEngine {
                                 &mut self.bind_groups,
                                 device,
                                 queue,
-                                &mut encoder,
+                                &mut encoding,
                                 &wgpu_shader.bind_group_layout,
                                 bindings,
                             );
-                            let mut cpass =
-                                encoder.begin_compute_pass(&ComputePassDescriptor::default());
+                            self.encoded.dispatches += 1;
+                            let cpass = encoding.compute_pass();
                             #[cfg(feature = "wgpu-profiler")]
                             let query = profiler
-                                .begin_query(shader.label, &mut cpass)
+                                .begin_query(shader.label, cpass)
                                 .with_parent(Some(&query));
                             #[cfg_attr(
                                 not(feature = "debug_layers"),
@@ -739,7 +752,7 @@ impl WgpuEngine {
                             cpass.set_bind_group(0, &bind_group, &[]);
                             cpass.dispatch_workgroups(x, y, z);
                             #[cfg(feature = "wgpu-profiler")]
-                            profiler.end_query(&mut cpass, query);
+                            profiler.end_query(cpass, query);
                         }
                     }
                 }
@@ -767,7 +780,7 @@ impl WgpuEngine {
                                 &mut self.bind_groups,
                                 device,
                                 queue,
-                                &mut encoder,
+                                &mut encoding,
                                 &wgpu_shader.bind_group_layout,
                                 bindings,
                             );
@@ -778,11 +791,11 @@ impl WgpuEngine {
                                 queue,
                                 proxy,
                             );
-                            let mut cpass =
-                                encoder.begin_compute_pass(&ComputePassDescriptor::default());
+                            self.encoded.dispatches += 1;
+                            let cpass = encoding.compute_pass();
                             #[cfg(feature = "wgpu-profiler")]
                             let query = profiler
-                                .begin_query(shader.label, &mut cpass)
+                                .begin_query(shader.label, cpass)
                                 .with_parent(Some(&query));
                             #[cfg_attr(
                                 not(feature = "debug_layers"),
@@ -801,7 +814,7 @@ impl WgpuEngine {
                             )?;
                             cpass.dispatch_workgroups_indirect(buf, *offset);
                             #[cfg(feature = "wgpu-profiler")]
-                            profiler.end_query(&mut cpass, query);
+                            profiler.end_query(cpass, query);
                         }
                     }
                 }
@@ -819,12 +832,13 @@ impl WgpuEngine {
                         &mut self.bind_groups,
                         device,
                         queue,
-                        &mut encoder,
+                        &mut encoding,
                         &shader.bind_group_layout,
                         &draw_params.resources,
                     );
                     let render_target = transient_map
                         .materialize_external_image_for_render_pass(&draw_params.target);
+                    let encoder = encoding.encoder();
                     let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                         label: None,
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -878,13 +892,17 @@ impl WgpuEngine {
                         .ok_or(Error::UnavailableBufferUsed(proxy.name, "download"))?;
                     let usage = BufferUsages::MAP_READ | BufferUsages::COPY_DST;
                     let buf = self.pool.get_buf(proxy.size, "download", usage, device);
-                    encoder.copy_buffer_to_buffer(src_buf, 0, &buf, 0, proxy.size);
+                    encoding
+                        .encoder()
+                        .copy_buffer_to_buffer(src_buf, 0, &buf, 0, proxy.size);
                     self.downloads.insert(proxy.id, buf);
                 }
                 Command::Clear(proxy, offset, size) => {
                     if let Some(buf) = self.bind_map.get_buf(*proxy) {
                         match &buf.buffer {
-                            MaterializedBuffer::Gpu(b) => encoder.clear_buffer(b, *offset, *size),
+                            MaterializedBuffer::Gpu(b) => {
+                                encoding.encoder().clear_buffer(b, *offset, *size);
+                            }
                             MaterializedBuffer::Cpu(b) => {
                                 let mut slice = &mut b.borrow_mut()[*offset as usize..];
                                 if let Some(size) = size {
@@ -905,6 +923,10 @@ impl WgpuEngine {
                 }
             }
         }
+        self.encoded.compute_passes += encoding.passes_begun;
+        let encoder = encoding.finish();
+        #[cfg(feature = "wgpu-profiler")]
+        let mut encoder = encoder;
         #[cfg(feature = "wgpu-profiler")]
         profiler.end_query(&mut encoder, query);
         // TODO: This only actually needs to happen once per frame, but run_recording happens two or three times
@@ -1267,7 +1289,7 @@ impl<'a> TransientBindMap<'a> {
         cache: &mut BindGroupCache,
         device: &Device,
         queue: &Queue,
-        encoder: &mut CommandEncoder,
+        encoding: &mut Encoding,
         layout: &BindGroupLayout,
         bindings: &[ResourceProxy],
     ) -> BindGroup {
@@ -1292,7 +1314,7 @@ impl<'a> TransientBindMap<'a> {
                                 | BufferUsages::VERTEX;
                             let buf = pool.get_buf(proxy.size, proxy.name, usage, device);
                             if bind_map.pending_clears.remove(&proxy.id) {
-                                encoder.clear_buffer(&buf, 0, None);
+                                encoding.encoder().clear_buffer(&buf, 0, None);
                             }
                             v.insert(BindMapBuffer {
                                 buffer: MaterializedBuffer::Gpu(buf),
@@ -1426,6 +1448,59 @@ impl<'a> TransientBindMap<'a> {
                 ResourceProxy::Image(_) => todo!(),
             })
             .collect()
+    }
+}
+
+/// The command encoder of one [`WgpuEngine::run_recording`], with the compute
+/// pass its dispatches are recorded into.
+///
+/// Consecutive dispatches share one compute pass: wgpu puts the barriers
+/// between them inside the pass. A pass is ended only when a command needs the
+/// encoder itself (a copy, a clear, a render pass). wgpu-core records each
+/// compute pass into a command buffer of its own, plus one before it for the
+/// pass's barriers, and a Vulkan driver keeps command-stream memory for every
+/// command buffer it has recorded: one pass per dispatch, as this engine used
+/// to open, held about 22 MiB of RADV command streams in a long-running app
+/// (rinch #2688).
+struct Encoding {
+    encoder: CommandEncoder,
+    pass: Option<ComputePass<'static>>,
+    /// Compute passes begun on this encoder.
+    passes_begun: u64,
+}
+
+impl Encoding {
+    fn new(encoder: CommandEncoder) -> Self {
+        Self {
+            encoder,
+            pass: None,
+            passes_begun: 0,
+        }
+    }
+
+    /// The encoder, for a command recorded outside a compute pass. Ends the
+    /// open compute pass, if any.
+    fn encoder(&mut self) -> &mut CommandEncoder {
+        self.pass = None;
+        &mut self.encoder
+    }
+
+    /// The open compute pass, begun if none is.
+    fn compute_pass(&mut self) -> &mut ComputePass<'static> {
+        let encoder = &mut self.encoder;
+        let passes_begun = &mut self.passes_begun;
+        self.pass.get_or_insert_with(|| {
+            *passes_begun += 1;
+            encoder
+                .begin_compute_pass(&ComputePassDescriptor::default())
+                .forget_lifetime()
+        })
+    }
+
+    /// Ends the open compute pass and gives back the encoder, to finish.
+    fn finish(mut self) -> CommandEncoder {
+        self.pass = None;
+        self.encoder
     }
 }
 

@@ -1185,6 +1185,58 @@ mod bind_group_cache_tests {
         assert_eq!(renderer.engine.bind_groups.groups.len(), 0);
     }
 
+    /// Consecutive dispatches share one compute pass. wgpu-core records every compute pass into
+    /// command buffers of its own, and a Vulkan driver keeps command-stream memory for each:
+    /// with a pass per dispatch, RADV held about 22 MiB of them in a long-running rinch window
+    /// (rinch #2688). A pass ends only where a copy or a clear needs the encoder.
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn consecutive_dispatches_share_a_compute_pass() {
+        let (device, queue) = gpu();
+        let mut renderer = renderer(&device);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let params = RenderParams {
+            base_color: Color::BLACK,
+            width: 256,
+            height: 64,
+            antialiasing_method: AaConfig::Area,
+        };
+        // A first frame settles the pool's buffers.
+        renderer
+            .render_to_texture(&device, &queue, &scene(0.0), &view, &params)
+            .unwrap();
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let before = renderer.engine.encoded;
+        renderer
+            .render_to_texture(&device, &queue, &scene(1.0), &view, &params)
+            .unwrap();
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let dispatches = renderer.engine.encoded.dispatches - before.dispatches;
+        let passes = renderer.engine.encoded.compute_passes - before.compute_passes;
+        assert!(dispatches >= 8, "only {dispatches} dispatches in a frame");
+        // Two commands between a frame's dispatches need the encoder, so each ends the pass it
+        // falls in: the clear of the bump buffer where a dispatch first binds it, and the copy of
+        // the bump buffer that `check_frames` reads back. A pass per dispatch took 15.
+        assert!(
+            passes <= 3,
+            "{dispatches} dispatches took {passes} compute passes"
+        );
+    }
+
     fn renderer(device: &Device) -> Renderer {
         Renderer::new(
             device,
