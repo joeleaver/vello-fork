@@ -16,9 +16,13 @@ use std::sync::Arc;
 use peniko::{Blob, ImageData};
 use png::{BitDepth, ColorType, Transformations};
 use skrifa::bitmap::{self, BitmapGlyph, BitmapStrikes};
-use skrifa::color::{ColorGlyph, ColorGlyphCollection};
+use skrifa::color::{
+    Brush, ColorGlyph, ColorGlyphCollection, ColorPainter, CompositeMode, Transform,
+};
+use skrifa::instance::LocationRef;
 use skrifa::prelude::Size;
 use skrifa::raw::TableProvider;
+use skrifa::raw::types::BoundingBox;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 
 /// The source one glyph is drawn from.
@@ -27,7 +31,8 @@ pub enum GlyphSource<'a> {
     Outline,
     /// A COLR glyph (v1 if the face has a v1 record for it, else v0),
     /// painted through skrifa's `ColorPainter` with the run's brush as the
-    /// foreground colour.
+    /// foreground colour. Only a glyph whose paint graph skrifa traverses
+    /// without an error: see [`GlyphSources::get`].
     Colr(ColorGlyph<'a>),
     /// An embedded bitmap (`sbix`, `CBDT` or `EBDT`), drawn as the image
     /// [`bitmap_image`] makes of it.
@@ -40,6 +45,8 @@ pub enum GlyphSource<'a> {
 pub struct GlyphSources<'a> {
     colors: ColorGlyphCollection<'a>,
     bitmaps: BitmapStrikes<'a>,
+    /// The face has `COLR` and the `CPAL` its glyphs are painted from.
+    colr: bool,
     per_glyph: bool,
 }
 
@@ -47,8 +54,12 @@ impl<'a> GlyphSources<'a> {
     /// The sources of `font`'s glyphs.
     pub fn new(font: &FontRef<'a>) -> Self {
         let bitmaps = font.bitmap_strikes();
+        let colr = font.colr().is_ok() && font.cpal().is_ok();
         Self {
-            per_glyph: font.colr().is_ok() && font.cpal().is_ok() || !bitmaps.is_empty(),
+            // COLR and bitmap glyphs are placed in font units: without a
+            // `head` (no units per em) every glyph is drawn as its outline.
+            per_glyph: font.head().is_ok() && (colr || !bitmaps.is_empty()),
+            colr,
             colors: font.color_glyphs(),
             bitmaps,
         }
@@ -66,11 +77,24 @@ impl<'a> GlyphSources<'a> {
     /// font size, before its transform): its COLR glyph, else the bitmap of
     /// the strike `BitmapStrikes::glyph_for_size` picks for that size, else
     /// its outline.
+    ///
+    /// A COLR glyph counts only in a face with `CPAL`, and only if skrifa
+    /// paints it without an error. A paint graph with a cycle, nested past
+    /// skrifa's depth limit, or with an offset or format that does not read
+    /// is not a colour glyph: it falls through to the bitmap, then the
+    /// outline. In a face without bitmaps that is Chrome's fallback, the
+    /// outline glyph (which draws nothing where the glyph has none). Those errors come from the
+    /// table's structure, never from the variation location (skrifa applies
+    /// a delta it cannot read as zero), so the check paints at the default
+    /// location and holds for every instance.
     pub fn get(&self, glyph: GlyphId, font_size: f32) -> GlyphSource<'a> {
         if !self.per_glyph {
             return GlyphSource::Outline;
         }
-        if let Some(color) = self.colors.get(glyph) {
+        if self.colr
+            && let Some(color) = self.colors.get(glyph)
+            && paints(&color)
+        {
             return GlyphSource::Colr(color);
         }
         match self.bitmaps.glyph_for_size(Size::new(font_size), glyph) {
@@ -78,6 +102,25 @@ impl<'a> GlyphSources<'a> {
             None => GlyphSource::Outline,
         }
     }
+}
+
+/// Whether skrifa paints `color` to the end without an error. The
+/// traversal calls a painter that records nothing.
+fn paints(color: &ColorGlyph<'_>) -> bool {
+    color.paint(LocationRef::default(), &mut NoPainter).is_ok()
+}
+
+/// A `ColorPainter` that draws nothing, for [`paints`].
+struct NoPainter;
+
+impl ColorPainter for NoPainter {
+    fn push_transform(&mut self, _: Transform) {}
+    fn pop_transform(&mut self) {}
+    fn push_clip_glyph(&mut self, _: GlyphId) {}
+    fn push_clip_box(&mut self, _: BoundingBox<f32>) {}
+    fn pop_clip(&mut self) {}
+    fn fill(&mut self, _: Brush<'_>) {}
+    fn push_layer(&mut self, _: CompositeMode) {}
 }
 
 /// The image a bitmap glyph is drawn as: straight-alpha RGBA8 at the

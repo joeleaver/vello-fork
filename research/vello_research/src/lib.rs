@@ -113,6 +113,8 @@
 #[cfg(all(test, not(all(feature = "wgpu", not(target_arch = "wasm32")))))]
 use pollster as _;
 
+#[cfg(test)]
+mod colr_paint_errors;
 mod debug;
 mod glyph_source;
 mod recording;
