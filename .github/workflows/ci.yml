@@ -50,8 +50,9 @@ env:
 # and as such will error out if our dependency tree accidentally tries to use std.
 # https://doc.rust-lang.org/stable/rustc/platform-support/x86_64-unknown-none.html
 #
-# Pull requests and merge queues may restore matching caches from `main`, but do not write their
-# own. Most caches are written only by successful pushes to `main`; scheduled-only jobs may also
+# Pull requests and merge queues may restore matching caches from `main` (in this fork, from
+# `rinch-patch`), but do not write their own. Most caches are written only by successful pushes to
+# `main` or `rinch-patch`; scheduled-only jobs may also
 # write caches for subsequent scheduled runs. This avoids filling the repository cache quota with
 # entries scoped to individual pull-request and merge-queue refs.
 
@@ -381,7 +382,8 @@ jobs:
     # The workspace crates' own tests: `vello_encoding`'s bump-size rules and learned
     # `BumpPolicy`, `vello_shaders`, `vello_common`, `vello_cpu` and the rest. `test-stable`
     # runs them only in its macOS leg, mixed into the snapshot run, and not at all on Linux;
-    # this job runs them on their own, so a failure here is never hidden by a snapshot one.
+    # this job runs them, and their doctests, on their own, so a failure here is never hidden by a
+    # snapshot one.
     # The two snapshot crates are left out because `test-stable` runs them.
     name: cargo test (workspace units)
     runs-on: ubuntu-latest
@@ -403,6 +405,10 @@ jobs:
 
       - name: cargo test
         run: cargo test --workspace --exclude vello_tests --exclude vello_research_tests --locked --all-features --lib --bins --tests --no-fail-fast
+
+      - name: cargo test --doc
+        if: ${{ !cancelled() }}
+        run: cargo test --doc --workspace --exclude vello_tests --exclude vello_research_tests --locked --all-features --no-fail-fast
 
   test-avx512:
     # Since GitHub runners don't support AVX-512, we need to run the tests with Intel SDE. This
