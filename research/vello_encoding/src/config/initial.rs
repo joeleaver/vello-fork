@@ -146,6 +146,31 @@ impl BumpSizes {
         }
     }
 
+    /// The most any recorded frame needed (the calibration below), in the
+    /// units of each rule: `rule` ([`Self::by_rule`]) over the margin the
+    /// rule is pinned to leave (`recorded_frames_fit_with_the_stated_margins`).
+    /// A learned size is never less ([`BumpPolicy`](super::BumpPolicy)), so a
+    /// scene no denser than those recorded never overflows one, whatever a
+    /// renderer drew before it. Binning's rule is an exact bound with no
+    /// margin, and blend's is not learned: both stay.
+    #[must_use]
+    pub fn most_recorded(rule: Self) -> Self {
+        let part = |len: u32, num: u64, den: u64| (u64::from(len) * num).div_ceil(den) as u32;
+        Self {
+            // 2.2.
+            lines: part(rule.lines, 5, 11),
+            binning: rule.binning,
+            // 2.
+            tiles: part(rule.tiles, 1, 2),
+            // 3.
+            seg_counts: part(rule.seg_counts, 1, 3),
+            segments: part(rule.segments, 1, 3),
+            blend: rule.blend,
+            // 4.5.
+            ptcl: part(rule.ptcl, 2, 9),
+        }
+    }
+
     /// These sizes with none past `max_bytes`, the device's largest storage
     /// binding, once the engine's pool rounds it up, and the binning space
     /// leaving room in `bin_data` for the info `layout` puts before it.
@@ -291,6 +316,22 @@ mod tests {
         ptcl_dynamic: u32,
     }
 
+    impl Recorded {
+        /// What the frame needed, the command list's static part included.
+        fn need(&self) -> BumpSizes {
+            let tiles = self.width.div_ceil(16) * self.height.div_ceil(16);
+            BumpSizes {
+                lines: self.lines,
+                binning: self.binning,
+                tiles: self.tiles,
+                seg_counts: self.seg_counts,
+                segments: self.seg_counts,
+                blend: 0,
+                ptcl: 64 * tiles + self.ptcl_dynamic,
+            }
+        }
+    }
+
     /// The curve-heavy scene at each size, and the window of floating panels
     /// that needs the most tiles per target tile.
     const RECORDED: [Recorded; 4] = [
@@ -365,6 +406,32 @@ mod tests {
         }
     }
 
+    /// The most recorded per rule unit holds every recorded frame: a learned
+    /// size, never less, holds them whatever the renderer learned first.
+    #[test]
+    fn the_most_recorded_holds_every_recorded_frame() {
+        for r in &RECORDED {
+            let rule = BumpSizes::by_rule(&layout(r.segments, r.paths), 0, r.width, r.height);
+            let m = BumpSizes::most_recorded(rule);
+            let tiles = r.width.div_ceil(16) * r.height.div_ceil(16);
+            for (have, need, what) in [
+                (m.lines, r.lines, "lines"),
+                (m.binning, r.binning, "binning"),
+                (m.tiles, r.tiles, "tiles"),
+                (m.segments, r.seg_counts, "segments"),
+                (m.seg_counts, r.seg_counts, "seg_counts"),
+                (m.ptcl, 64 * tiles + r.ptcl_dynamic, "ptcl"),
+            ] {
+                assert!(
+                    have >= need,
+                    "{}x{} {what}: {have} < {need}",
+                    r.width,
+                    r.height
+                );
+            }
+        }
+    }
+
     /// Each recorded frame, once a renderer has learned it: given at least
     /// twice what it needed, or the rule where that is less.
     #[test]
@@ -373,16 +440,7 @@ mod tests {
         use super::super::learned::tests::{counters, frame};
         for r in &RECORDED {
             let l = layout(r.segments, r.paths);
-            let tiles = r.width.div_ceil(16) * r.height.div_ceil(16);
-            let need = BumpSizes {
-                lines: r.lines,
-                binning: r.binning,
-                tiles: r.tiles,
-                seg_counts: r.seg_counts,
-                segments: r.seg_counts,
-                blend: 0,
-                ptcl: 64 * tiles + r.ptcl_dynamic,
-            };
+            let need = r.need();
             let mut p = BumpPolicy::default();
             for _ in 0..400 {
                 let given = p.frame_sizes(&l, 0, r.width, r.height, u64::MAX);
@@ -409,6 +467,47 @@ mod tests {
                     r.height
                 );
             }
+        }
+    }
+
+    /// A renderer that learned a sparse scene, then given a recorded one as
+    /// large in paths and segments (a sudden density jump: a paste, an
+    /// image, a chart), fits it in its first frame: a learned size is never
+    /// below the most recorded.
+    #[test]
+    fn a_recorded_frame_after_a_sparse_one_fits_its_first_frame() {
+        use super::super::learned::tests::{counters, frame};
+        use super::super::{BumpPolicy, Observed};
+        for r in &RECORDED {
+            let l = layout(r.segments, r.paths);
+            let need = r.need();
+            let sparse = BumpSizes {
+                lines: need.lines / 8,
+                binning: need.binning / 8,
+                tiles: need.tiles / 8,
+                seg_counts: need.seg_counts / 8,
+                segments: need.segments / 8,
+                blend: 0,
+                ptcl: need.ptcl / 4,
+            };
+            let mut p = BumpPolicy::default();
+            let draw = |p: &mut BumpPolicy, need: &BumpSizes| {
+                let given = p.frame_sizes(&l, 0, r.width, r.height, u64::MAX);
+                p.given(given);
+                let g = frame(&l, r.width, r.height, &given);
+                p.observe(&g, &counters(&g, need), 0, u64::MAX)
+            };
+            for _ in 0..400 {
+                assert_eq!(draw(&mut p, &sparse), Observed::Fitted);
+            }
+            assert!(p.learning());
+            assert_eq!(
+                draw(&mut p, &need),
+                Observed::Fitted,
+                "{}x{}",
+                r.width,
+                r.height
+            );
         }
     }
 }

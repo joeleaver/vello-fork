@@ -234,7 +234,8 @@ impl BumpPolicy {
     }
 
     /// The rules' sizes, or once learning, the learned ones: [`MARGIN`] times
-    /// the high-water need per rule unit, at most the rule. Where the most a
+    /// the high-water need per rule unit, at least the most any recorded
+    /// frame needed ([`BumpSizes::most_recorded`]), at most the rule. Where the most a
     /// frame needed passes half the rule, the rule; where it passes the rule
     /// itself (a frame that overflowed the rule and was grown), that with a
     /// quarter to spare, as an overflow grows it.
@@ -250,7 +251,9 @@ impl BumpPolicy {
         if !self.learning() {
             return rule;
         }
-        let units = BumpSizes::by_rule(layout, clip_depth, width, height).to_array();
+        let by_rule = BumpSizes::by_rule(layout, clip_depth, width, height);
+        let most = BumpSizes::most_recorded(by_rule).to_array();
+        let units = by_rule.to_array();
         let mut sizes = rule.to_array();
         for i in LEARNED {
             let rule = u128::from(sizes[i]);
@@ -258,7 +261,7 @@ impl BumpPolicy {
                 (u128::from(units[i].max(1)) * u128::from(self.peaks[i])).div_ceil(RATIO_ONE);
             let fit = need * u128::from(MARGIN);
             let size = if fit <= rule {
-                fit.max(LEARNED_FLOOR.into()).min(rule)
+                fit.max(most[i].into()).max(LEARNED_FLOOR.into()).min(rule)
             } else {
                 rule.max(need + need / 4)
             };
@@ -367,7 +370,7 @@ pub(super) mod tests {
         }
         assert!(p.learning());
         let learned = p.target(&l, 0, 1280, 800, u64::MAX);
-        assert!(learned.ptcl * 3 < rule.ptcl && learned.tiles * 6 < rule.tiles);
+        assert!(learned.ptcl * 3 < rule.ptcl && learned.tiles * 2 <= rule.tiles);
         // The buffers made so far stay until a window has asked less.
         assert_eq!(p.frame_sizes(&l, 0, 1280, 800, u64::MAX), rule);
         for _ in 0..WINDOW {
