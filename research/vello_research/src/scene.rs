@@ -731,7 +731,21 @@ impl<'a> DrawGlyphs<'a> {
         let font_index = self.run.font.index;
         let blob = &self.run.font.data.clone();
         let font = skrifa::FontRef::from_index(blob.as_ref(), font_index).unwrap();
-        let upem: f32 = font.head().map(|h| h.units_per_em()).unwrap().into();
+        // `GlyphSources::has_color` is false for a face without `head`, so
+        // `draw` sends no such face here; drawn as outlines if one comes.
+        let Ok(head) = font.head() else {
+            self.run.glyphs.start = self.run.glyphs.end;
+            self.run.stream_offsets = self.scene.encoding.stream_offsets();
+            if self.draw_outline_glyphs(style, glyphs) == 0 {
+                self.scene
+                    .encoding
+                    .resources
+                    .normalized_coords
+                    .truncate(self.run.normalized_coords.start);
+            }
+            return;
+        };
+        let upem: f32 = head.units_per_em().into();
         let run_transform = self.run.transform.to_kurbo();
         let colr_scale = Affine::scale_non_uniform(
             (self.run.font_size / upem).into(),
@@ -831,20 +845,15 @@ impl<'a> DrawGlyphs<'a> {
                             .glyph_transform
                             .unwrap_or(Transform::IDENTITY)
                             .to_kurbo();
-                    colr.paint(
-                        location,
-                        &mut DrawColorGlyphs {
-                            scene: self.scene,
-                            cpal: &font.cpal().unwrap(),
-                            outlines: &font.outline_glyphs(),
-                            transform_stack: vec![Transform::from_kurbo(&transform)],
-                            clip_box: DEFAULT_CLIP_RECT,
-                            clip_depth: 0,
-                            location,
-                            foreground_brush: self.brush,
-                        },
+                    // `GlyphSources` names COLR only in a face with CPAL.
+                    let Ok(cpal) = font.cpal() else {
+                        continue;
+                    };
+                    let outlines = font.outline_glyphs();
+                    DrawColorGlyphs::new(
+                        self.scene, &cpal, &outlines, transform, location, self.brush,
                     )
-                    .unwrap();
+                    .paint(&colr);
                 }
             }
         }
@@ -865,15 +874,65 @@ const BOUND: f64 = 100_000.;
 const DEFAULT_CLIP_RECT: Rect = Rect::new(-BOUND, -BOUND, BOUND, BOUND);
 
 /// An adapter from [`Scene`] to [`ColorPainter`].
-struct DrawColorGlyphs<'a> {
+pub(crate) struct DrawColorGlyphs<'a> {
     scene: &'a mut Scene,
     transform_stack: Vec<Transform>,
     cpal: &'a Cpal<'a>,
     outlines: &'a OutlineGlyphCollection<'a>,
     clip_box: Rect,
     clip_depth: u32,
+    /// For each clip skrifa has pushed and not popped, whether it pushed a
+    /// clip layer: a clip glyph with no outline pushes none, and its
+    /// `pop_clip` must pop none.
+    clips: Vec<bool>,
+    /// The clip and blend layers pushed and not yet popped.
+    pub(crate) open_layers: u32,
     location: LocationRef<'a>,
     foreground_brush: BrushRef<'a>,
+}
+
+impl<'a> DrawColorGlyphs<'a> {
+    /// A painter into `scene`, under `transform`, with `cpal`'s colours,
+    /// the face's `outlines` for clip and fill glyphs, at `location`, and
+    /// `foreground_brush` for the text colour.
+    pub(crate) fn new(
+        scene: &'a mut Scene,
+        cpal: &'a Cpal<'a>,
+        outlines: &'a OutlineGlyphCollection<'a>,
+        transform: Affine,
+        location: LocationRef<'a>,
+        foreground_brush: BrushRef<'a>,
+    ) -> Self {
+        Self {
+            scene,
+            transform_stack: vec![Transform::from_kurbo(&transform)],
+            cpal,
+            outlines,
+            clip_box: DEFAULT_CLIP_RECT,
+            clip_depth: 0,
+            clips: Vec::new(),
+            open_layers: 0,
+            location,
+            foreground_brush,
+        }
+    }
+
+    /// Paint `colr` into the scene. `GlyphSources::get` names COLR only for
+    /// a glyph skrifa paints without an error, so an error here is not
+    /// expected; if one comes, the traversal stopped part way, and the
+    /// layers it left open are popped so that what follows in the scene is
+    /// not drawn inside them. What it drew before the error stays (#3155:
+    /// this used to unwrap, and a broken font panicked the renderer).
+    pub(crate) fn paint(&mut self, colr: &skrifa::color::ColorGlyph<'_>) {
+        let location = self.location;
+        if let Err(error) = colr.paint(location, self) {
+            log::warn!("Color Glyph (emoji) rendering: paint failed: {error}");
+            for _ in 0..self.open_layers {
+                self.scene.pop_layer();
+            }
+            self.open_layers = 0;
+        }
+    }
 }
 
 impl ColorPainter for DrawColorGlyphs<'_> {
@@ -891,6 +950,7 @@ impl ColorPainter for DrawColorGlyphs<'_> {
         let Some(outline) = self.outlines.get(glyph_id) else {
             log::warn!("Color Glyph (emoji) rendering: Color Glyph references missing outline");
             // TODO: In theory, we should record the name of the emoji font used, etc. here
+            self.clips.push(false);
             return;
         };
 
@@ -898,9 +958,12 @@ impl ColorPainter for DrawColorGlyphs<'_> {
         let draw_settings = DrawSettings::unhinted(Size::unscaled(), self.location);
 
         let Ok(_) = outline.draw(draw_settings, &mut path) else {
+            self.clips.push(false);
             return;
         };
+        self.clips.push(true);
         self.clip_depth += 1;
+        self.open_layers += 1;
         self.scene
             .push_clip_layer(Fill::NonZero, self.last_transform().to_kurbo(), &path.0);
     }
@@ -915,13 +978,20 @@ impl ColorPainter for DrawColorGlyphs<'_> {
         if self.clip_depth == 0 {
             self.clip_box = clip_box;
         }
+        self.clips.push(true);
         self.clip_depth += 1;
+        self.open_layers += 1;
         self.scene
             .push_clip_layer(Fill::NonZero, self.last_transform().to_kurbo(), &clip_box);
     }
 
     fn pop_clip(&mut self) {
+        // Only a clip that pushed a layer pops one.
+        if self.clips.pop() != Some(true) {
+            return;
+        }
         self.scene.pop_layer();
+        self.open_layers = self.open_layers.saturating_sub(1);
         self.clip_depth -= 1;
         if self.clip_depth == 0 {
             self.clip_box = DEFAULT_CLIP_RECT;
@@ -957,6 +1027,7 @@ impl ColorPainter for DrawColorGlyphs<'_> {
             // TODO:
             _ => Compose::SrcOver,
         };
+        self.open_layers += 1;
         self.scene.push_layer(
             Fill::NonZero,
             blend,
@@ -968,6 +1039,7 @@ impl ColorPainter for DrawColorGlyphs<'_> {
 
     fn pop_layer(&mut self) {
         self.scene.pop_layer();
+        self.open_layers = self.open_layers.saturating_sub(1);
     }
 
     fn fill_glyph(
