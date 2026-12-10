@@ -287,6 +287,7 @@ struct ResourcePool {
     /// Whether `get_buf` let superseded buffers go since the bind-group cache last looked.
     released: bool,
     /// How many buffers `get_buf` has made, where it had none of the size to hand back.
+    #[cfg(test)]
     made: u64,
 }
 
@@ -993,6 +994,7 @@ impl WgpuEngine {
 
     /// How many buffers the pool has made so far: a frame that reuses what earlier frames left
     /// makes none.
+    #[cfg(test)]
     pub(crate) fn buffers_made(&self) -> u64 {
         self.pool.made
     }
@@ -1218,7 +1220,10 @@ impl ResourcePool {
             self.bufs.retain(|kept, _| !supersedes(&props, kept));
             self.released |= self.bufs.len() != before;
         }
-        self.made += 1;
+        #[cfg(test)]
+        {
+            self.made += 1;
+        }
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(name),
             size: rounded_size,
