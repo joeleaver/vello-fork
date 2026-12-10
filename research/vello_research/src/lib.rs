@@ -1095,6 +1095,8 @@ mod bind_group_cache_tests {
             assert_eq!(renderer.check_frames(&device), FrameCheck::Settled);
         };
         frame(&mut renderer, 0.0);
+        // The frames move one shape a pixel at a time: their bump sizes stay those of the first,
+        // so a buffer made later could only be a download.
         let made = renderer.engine.buffers_made();
         assert!(made > 0, "the first frame made its buffers");
         for i in 1..=8 {

@@ -980,7 +980,8 @@ impl WgpuEngine {
     /// Gives a download [`Self::take_download`] handed out back to the pool, unmapped, for a
     /// later download of its size to use (rinch-patch, rinch #3299). The bump counters are read
     /// back every frame, and a download dropped instead was made again the next frame: a buffer,
-    /// its memory and its allocator entry per frame.
+    /// its memory and its allocator entry per frame. The pool keeps as many as were ever out at
+    /// once: at most the renderer's readback limit, each the size of the counters.
     pub(crate) fn recycle_download(&mut self, buf: Buffer) {
         let props = BufferProperties {
             size: buf.size(),
