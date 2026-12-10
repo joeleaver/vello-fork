@@ -187,9 +187,14 @@ impl BumpPolicy {
             if grown == had {
                 return Observed::TooLarge;
             }
+            let asked = BumpSizes::grown_for(g, bump, max_bytes).to_array();
             let (had, rule) = (had.to_array(), rule.to_array());
-            if self.learning() && LEARNED.iter().any(|&i| had[i] < rule[i]) {
-                // Learned sizes overflowed where the rules would not have.
+            if self.learning()
+                && LEARNED
+                    .iter()
+                    .any(|&i| had[i] < rule[i] && asked[i] > had[i])
+            {
+                // A learned size below its rule overflowed.
                 self.warmup = self.warmup.saturating_mul(2).min(MAX_WARMUP);
             }
             self.floor = grown;
@@ -208,7 +213,15 @@ impl BumpPolicy {
         self.fitted = self.fitted.saturating_add(1);
         if self.learning() {
             let target = self.target(&g.layout, clip_depth, width, height, max_bytes);
-            self.window_most = self.window_most.at_least(target);
+            // A scene past the rules keeps its own need, with a quarter to
+            // spare as an overflow grows it, when the window shrinks.
+            let mut kept = target.to_array();
+            for i in LEARNED {
+                let need = u64::from(needed[i]) + u64::from(needed[i]) / 4;
+                kept[i] = kept[i].max(need.min(u32::MAX.into()) as u32);
+            }
+            let kept = BumpSizes::from_array(kept).capped(&g.layout, max_bytes);
+            self.window_most = self.window_most.at_least(kept);
             self.window_frames += 1;
             if self.window_frames >= WINDOW {
                 self.shrink_to_window();
@@ -235,10 +248,10 @@ impl BumpPolicy {
 
     /// The rules' sizes, or once learning, the learned ones: [`MARGIN`] times
     /// the high-water need per rule unit, at least the most any recorded
-    /// frame needed ([`BumpSizes::most_recorded`]), at most the rule. Where the most a
-    /// frame needed passes half the rule, the rule; where it passes the rule
-    /// itself (a frame that overflowed the rule and was grown), that with a
-    /// quarter to spare, as an overflow grows it.
+    /// frame needed ([`BumpSizes::most_recorded`]), never more than the rule.
+    /// A peak per unit can come from a sparse scene the rules' floors gave
+    /// room, so past the rule it says nothing of a denser one: only a frame's
+    /// own need keeps a size past the rule (the floor, and its window).
     fn target(
         &self,
         layout: &Layout,
@@ -260,12 +273,8 @@ impl BumpPolicy {
             let need =
                 (u128::from(units[i].max(1)) * u128::from(self.peaks[i])).div_ceil(RATIO_ONE);
             let fit = need * u128::from(MARGIN);
-            let size = if fit <= rule {
-                fit.max(most[i].into()).max(LEARNED_FLOOR.into()).min(rule)
-            } else {
-                rule.max(need + need / 4)
-            };
-            sizes[i] = size.min(u32::MAX.into()) as u32;
+            let size = fit.max(most[i].into()).max(LEARNED_FLOOR.into()).min(rule);
+            sizes[i] = size as u32;
         }
         BumpSizes::from_array(sizes).capped(layout, max_bytes)
     }
@@ -486,6 +495,41 @@ pub(super) mod tests {
             assert_eq!(seen, Observed::Fitted, "{given:?}");
         }
         assert!(p.learning());
+    }
+
+    /// A sparse scene the rules' floors give room (large stroked circles:
+    /// 3000 lines from a few path tags) learns a high peak per tag. A dense scene
+    /// after it is given no more than its rule: the peak says nothing past it.
+    #[test]
+    fn a_learned_size_never_passes_the_rule() {
+        let mut p = BumpPolicy::default();
+        let sparse = layout(10, 2);
+        let need = BumpSizes {
+            lines: 3000,
+            binning: 2,
+            tiles: 600,
+            seg_counts: 3000,
+            segments: 3000,
+            blend: 0,
+            ptcl: 64 * 80 * 50,
+        };
+        for _ in 0..WARMUP * 2 {
+            assert_eq!(
+                draw(&mut p, &sparse, (1280, 800), &need).1,
+                Observed::Fitted
+            );
+        }
+        assert!(p.learning());
+        let dense = layout(20_000, 40);
+        let rule = BumpSizes::initial(&dense, 0, 1280, 800, u64::MAX);
+        let given = p.frame_sizes(&dense, 0, 1280, 800, u64::MAX);
+        assert!(
+            given.lines <= rule.lines,
+            "{} > {}",
+            given.lines,
+            rule.lines
+        );
+        assert!(given.segments <= rule.segments && given.ptcl <= rule.ptcl);
     }
 
     #[test]
