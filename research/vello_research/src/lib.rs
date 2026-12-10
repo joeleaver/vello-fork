@@ -1057,6 +1057,56 @@ mod bind_group_cache_tests {
         );
     }
 
+    /// A frame whose counters came back hands its download to the next frame: a run of frames
+    /// past the first makes no buffer at all. Each frame made a new download for its bump
+    /// counters and dropped it once read (901 in a 900-frame run of rinch's system monitor,
+    /// rinch #3299).
+    #[test]
+    #[ignore = "needs a GPU adapter"]
+    fn frames_after_the_first_make_no_buffer() {
+        let (device, queue) = gpu();
+        let mut renderer = renderer(&device);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let params = RenderParams {
+            base_color: Color::BLACK,
+            width: 256,
+            height: 64,
+            antialiasing_method: AaConfig::Area,
+        };
+        let frame = |renderer: &mut Renderer, dx: f64| {
+            renderer
+                .render_to_texture(&device, &queue, &scene(dx), &view, &params)
+                .unwrap();
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            assert_eq!(renderer.check_frames(&device), FrameCheck::Settled);
+        };
+        frame(&mut renderer, 0.0);
+        let made = renderer.engine.buffers_made();
+        assert!(made > 0, "the first frame made its buffers");
+        for i in 1..=8 {
+            frame(&mut renderer, f64::from(i));
+        }
+        assert_eq!(
+            renderer.engine.buffers_made(),
+            made,
+            "frames after the first made buffers"
+        );
+    }
+
     fn renderer(device: &Device) -> Renderer {
         Renderer::new(
             device,
