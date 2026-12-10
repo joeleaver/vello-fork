@@ -82,8 +82,8 @@ impl<'a> GlyphSources<'a> {
     /// paints it without an error. A paint graph with a cycle, nested past
     /// skrifa's depth limit, or with an offset or format that does not read
     /// is not a colour glyph: it falls through to the bitmap, then the
-    /// outline, as Chrome falls back to the outline glyph (which draws
-    /// nothing where the glyph has none). Those errors come from the
+    /// outline. In a face without bitmaps that is Chrome's fallback, the
+    /// outline glyph (which draws nothing where the glyph has none). Those errors come from the
     /// table's structure, never from the variation location (skrifa applies
     /// a delta it cannot read as zero), so the check paints at the default
     /// location and holds for every instance.

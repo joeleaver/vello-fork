@@ -179,21 +179,22 @@ fn a_paint_error_part_way_closes_the_layers_it_opened() {
     )
     .paint(&color);
     let encoding = scene.encoding();
-    assert!(
-        encoding.max_open_clips >= 1,
-        "the clip was pushed before the error"
-    );
-    assert_eq!(encoding.n_open_clips, 0, "and popped after it");
+    // skrifa leaves the glyph's root clip box open when the error comes
+    // from inside it; the painter pops it.
+    assert!(encoding.max_open_clips >= 1, "a layer was opened");
+    assert_eq!(encoding.n_open_clips, 0, "and none is left open");
 }
 
-/// A clip glyph with no outline pushes no layer, so its `pop_clip` pops
-/// none. It used to pop one: the clip around it, so what followed was drawn
-/// unclipped (or, with none open, the clip depth underflowed: a panic in a
-/// debug build). skrifa reaches `push_clip_glyph` only for a `PaintGlyph`
-/// whose child is not a plain fill (that pair it sends as `fill_glyph`), so
-/// the painter is driven here directly.
+/// A clip glyph with no outline clips to nothing, as Chrome clips to an
+/// empty path: it pushes a clip layer, and its `pop_clip` pops that layer.
+/// It used to push none, so the paint under it filled the whole clip box,
+/// and its `pop_clip` popped the clip around it (or, with none open,
+/// underflowed the clip depth: a panic in a debug build). skrifa reaches
+/// `push_clip_glyph` only for a `PaintGlyph` whose child is not a plain
+/// fill (that pair it sends as `fill_glyph`), so the painter is driven here
+/// directly.
 #[test]
-fn a_clip_glyph_without_an_outline_pops_no_layer() {
+fn a_clip_glyph_without_an_outline_clips_to_nothing() {
     use skrifa::color::ColorPainter;
     let font = FontRef::new(NOTO).unwrap();
     let cpal = font.cpal().unwrap();
@@ -217,14 +218,14 @@ fn a_clip_glyph_without_an_outline_pops_no_layer() {
         y_max: 10.0,
     });
     painter.push_clip_glyph(missing);
+    assert_eq!(painter.open_layers, 2, "the missing glyph's clip is pushed");
     painter.pop_clip();
-    assert_eq!(
-        painter.open_layers, 1,
-        "the clip box is still open after the missing glyph's pop"
-    );
+    assert_eq!(painter.open_layers, 1, "its pop leaves the clip box open");
     painter.pop_clip();
     assert_eq!(painter.open_layers, 0);
-    assert_eq!(scene.encoding().n_open_clips, 0);
+    let encoding = scene.encoding();
+    assert_eq!(encoding.max_open_clips, 2);
+    assert_eq!(encoding.n_open_clips, 0);
 }
 
 /// A painter that draws nothing, to ask skrifa whether a glyph paints.

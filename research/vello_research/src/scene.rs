@@ -881,10 +881,6 @@ pub(crate) struct DrawColorGlyphs<'a> {
     outlines: &'a OutlineGlyphCollection<'a>,
     clip_box: Rect,
     clip_depth: u32,
-    /// For each clip skrifa has pushed and not popped, whether it pushed a
-    /// clip layer: a clip glyph with no outline pushes none, and its
-    /// `pop_clip` must pop none.
-    clips: Vec<bool>,
     /// The clip and blend layers pushed and not yet popped.
     pub(crate) open_layers: u32,
     location: LocationRef<'a>,
@@ -910,7 +906,6 @@ impl<'a> DrawColorGlyphs<'a> {
             outlines,
             clip_box: DEFAULT_CLIP_RECT,
             clip_depth: 0,
-            clips: Vec::new(),
             open_layers: 0,
             location,
             foreground_brush,
@@ -947,21 +942,23 @@ impl ColorPainter for DrawColorGlyphs<'_> {
     }
 
     fn push_clip_glyph(&mut self, glyph_id: GlyphId) {
-        let Some(outline) = self.outlines.get(glyph_id) else {
-            log::warn!("Color Glyph (emoji) rendering: Color Glyph references missing outline");
-            // TODO: In theory, we should record the name of the emoji font used, etc. here
-            self.clips.push(false);
-            return;
-        };
-
+        // A clip glyph with no outline, or one that does not draw, clips to
+        // nothing, as Chrome clips to an empty path: the paint under it
+        // draws nothing, and the `pop_clip` skrifa sends for it pops this
+        // layer. (It used to push no layer, so its fill covered the whole
+        // clip box and its `pop_clip` popped the clip around it.)
         let mut path = BezPathOutline(BezPath::new());
-        let draw_settings = DrawSettings::unhinted(Size::unscaled(), self.location);
-
-        let Ok(_) = outline.draw(draw_settings, &mut path) else {
-            self.clips.push(false);
-            return;
-        };
-        self.clips.push(true);
+        match self.outlines.get(glyph_id) {
+            Some(outline) => {
+                let draw_settings = DrawSettings::unhinted(Size::unscaled(), self.location);
+                if outline.draw(draw_settings, &mut path).is_err() {
+                    path.0 = BezPath::new();
+                }
+            }
+            None => {
+                log::warn!("Color Glyph (emoji) rendering: Color Glyph references missing outline");
+            }
+        }
         self.clip_depth += 1;
         self.open_layers += 1;
         self.scene
@@ -978,7 +975,6 @@ impl ColorPainter for DrawColorGlyphs<'_> {
         if self.clip_depth == 0 {
             self.clip_box = clip_box;
         }
-        self.clips.push(true);
         self.clip_depth += 1;
         self.open_layers += 1;
         self.scene
@@ -986,10 +982,6 @@ impl ColorPainter for DrawColorGlyphs<'_> {
     }
 
     fn pop_clip(&mut self) {
-        // Only a clip that pushed a layer pops one.
-        if self.clips.pop() != Some(true) {
-            return;
-        }
         self.scene.pop_layer();
         self.open_layers = self.open_layers.saturating_sub(1);
         self.clip_depth -= 1;
