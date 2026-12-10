@@ -130,6 +130,11 @@ pub struct BumpPolicy {
     /// The most any fitted frame needed over its rule, in units of
     /// `1 / RATIO_ONE`; above `RATIO_ONE` only where a frame needed more.
     past_rule: [u64; FIELDS],
+    /// The most any fitted frame needed, whatever its scene: the part of a
+    /// ceiling past its rule is never more than this and a quarter, so a
+    /// sparse scene past a floor-sized rule cannot lift a denser scene's
+    /// ceiling past what any frame needed.
+    past_most: [u32; FIELDS],
     /// What every overflow so far grew the buffers to, never lowered: the
     /// sizes the policy replaced gave, past the rules. An overflow that these
     /// would have held was learning's.
@@ -152,6 +157,7 @@ impl Default for BumpPolicy {
         Self {
             peaks: [0; FIELDS],
             past_rule: [0; FIELDS],
+            past_most: [0; FIELDS],
             high_water: BumpSizes::default(),
             fitted: 0,
             warmup: WARMUP,
@@ -246,6 +252,7 @@ impl BumpPolicy {
         for i in LEARNED {
             self.peaks[i] = self.peaks[i].max(ratio(needed[i], units[i]));
             self.past_rule[i] = self.past_rule[i].max(ratio(needed[i], rule[i]));
+            self.past_most[i] = self.past_most[i].max(needed[i]);
         }
         self.fitted = self.fitted.saturating_add(1);
         if self.learning() {
@@ -282,7 +289,9 @@ impl BumpPolicy {
     /// most any recorded frame needed ([`BumpSizes::most_recorded`]).
     ///
     /// The ceiling is the rule, or where a frame needed more than its rule,
-    /// the rule times the most any did over it, and a quarter more. A peak per
+    /// the rule times the most any did over it, and a quarter more, but never
+    /// past the most any frame needed and a quarter (a ratio from a sparse
+    /// scene past a floor-sized rule would otherwise lift a dense one's). A peak per
     /// unit can come from a sparse scene the rules' floors gave room, so past
     /// the ceiling it says nothing of a denser one; a need over the rule is a
     /// ratio to the rule, which the floors' room leaves under 1.
@@ -301,6 +310,8 @@ impl BumpPolicy {
                 let (num, den) = PAST_RULE_SPARE;
                 let past = (u128::from(sizes[i]) * u128::from(self.past_rule[i]) * num)
                     .div_ceil(RATIO_ONE * den);
+                let most = (u128::from(self.past_most[i]) * num).div_ceil(den);
+                let past = past.min(most).max(sizes[i].into());
                 sizes[i] = past.min(u32::MAX.into()) as u32;
             }
         }

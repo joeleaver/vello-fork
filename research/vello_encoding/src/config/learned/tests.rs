@@ -420,3 +420,39 @@ fn a_loss_the_high_water_mark_would_have_held_doubles_the_warm_up() {
     }
     assert!(p.learning());
 }
+
+/// A sparse scene past its floor-sized rule (a few large stroked circles,
+/// three times the lines floor) sets a ratio over its rule. A dense scene
+/// after it is given no more than its own rule: the part past a rule is never
+/// more than what a frame needed.
+#[test]
+fn a_sparse_scene_past_its_floor_does_not_lift_a_dense_scene() {
+    let mut p = BumpPolicy::default();
+    let sparse = layout(10, 2);
+    let rule = BumpSizes::initial(&sparse, 0, 1280, 800, u64::MAX);
+    let need = BumpSizes {
+        lines: rule.lines * 3,
+        binning: 2,
+        tiles: 600,
+        seg_counts: 3000,
+        segments: 3000,
+        blend: 0,
+        ptcl: 64 * 80 * 50,
+    };
+    for _ in 0..WARMUP * 4 {
+        draw(&mut p, &sparse, (1280, 800), &need);
+    }
+    assert_eq!(
+        draw(&mut p, &sparse, (1280, 800), &need).1,
+        Observed::Fitted
+    );
+    let dense = layout(20_000, 40);
+    let rule = BumpSizes::initial(&dense, 0, 1280, 800, u64::MAX);
+    let given = p.frame_sizes(&dense, 0, 1280, 800, u64::MAX);
+    assert!(
+        given.lines <= rule.lines,
+        "{} > {}",
+        given.lines,
+        rule.lines
+    );
+}
