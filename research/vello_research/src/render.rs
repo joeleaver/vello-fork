@@ -58,6 +58,14 @@ pub struct Render {
     fine_resources: Option<FineResources>,
     mask_buf: Option<ResourceProxy>,
 
+    /// Whether the coarse recording keeps the path bounding boxes and the line
+    /// soup for the debug layers, and downloads the lines. Only a caller that
+    /// takes them afterwards (`take_captured_buffers`) and releases them may
+    /// set it: a `Render` dropped with buffers still captured panics. The
+    /// buffers are captured only where the frame is also `robust`, since the
+    /// line count to read them by comes from the bump counters.
+    #[cfg(feature = "debug_layers")]
+    pub(crate) capture_debug_buffers: bool,
     #[cfg(feature = "debug_layers")]
     captured_buffers: Option<CapturedBuffers>,
 }
@@ -128,6 +136,8 @@ impl Render {
             fine_wg_count: None,
             fine_resources: None,
             mask_buf: None,
+            #[cfg(feature = "debug_layers")]
+            capture_debug_buffers: false,
             #[cfg(feature = "debug_layers")]
             captured_buffers: None,
         }
@@ -550,7 +560,7 @@ impl Render {
 
         #[cfg(feature = "debug_layers")]
         {
-            if robust {
+            if robust && self.capture_debug_buffers {
                 let path_bboxes = *path_bbox_buf.as_buf().unwrap();
                 let lines = *lines_buf.as_buf().unwrap();
                 recording.download(lines);
