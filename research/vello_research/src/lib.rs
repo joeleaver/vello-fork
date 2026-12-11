@@ -818,6 +818,12 @@ impl Renderer {
         params: &RenderParams,
     ) -> Result<RenderResult> {
         let mut render = Render::new();
+        // `render_to_texture_async` draws the debug layers from these, and
+        // releases them.
+        #[cfg(feature = "debug_layers")]
+        {
+            render.capture_debug_buffers = true;
+        }
         let encoding = scene.encoding();
         // TODO: turn this on; the download feature interacts with CPU dispatch.
         // Currently this is always enabled when the `debug_layers` setting is enabled as the bump
