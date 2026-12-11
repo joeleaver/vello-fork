@@ -993,8 +993,8 @@ impl WgpuEngine {
     }
 
     /// How many buffers the pool has made so far: a frame that reuses what earlier frames left
-    /// makes none.
-    #[cfg(test)]
+    /// makes none. Gated like the GPU tests that read it, which do not build for wasm32.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     pub(crate) fn buffers_made(&self) -> u64 {
         self.pool.made
     }
