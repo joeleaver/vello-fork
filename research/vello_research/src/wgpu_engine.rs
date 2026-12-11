@@ -286,6 +286,9 @@ struct ResourcePool {
     bufs: HashMap<BufferProperties, Vec<Buffer>>,
     /// Whether `get_buf` let superseded buffers go since the bind-group cache last looked.
     released: bool,
+    /// How many buffers `get_buf` has made, where it had none of the size to hand back.
+    #[cfg(test)]
+    made: u64,
 }
 
 /// The transient bind map contains short-lifetime resources.
@@ -975,6 +978,27 @@ impl WgpuEngine {
         self.downloads.remove(&buf.id);
     }
 
+    /// Gives a download [`Self::take_download`] handed out back to the pool, unmapped, for a
+    /// later download of its size to use (rinch-patch, rinch #3299). The bump counters are read
+    /// back every frame, and a download dropped instead was made again the next frame: a buffer,
+    /// its memory and its allocator entry per frame. The pool keeps as many as were ever out at
+    /// once: at most the renderer's readback limit, each the size of the counters.
+    pub(crate) fn recycle_download(&mut self, buf: Buffer) {
+        let props = BufferProperties {
+            size: buf.size(),
+            usages: buf.usage(),
+            name: "download",
+        };
+        self.pool.bufs.entry(props).or_default().push(buf);
+    }
+
+    /// How many buffers the pool has made so far: a frame that reuses what earlier frames left
+    /// makes none. Gated like the GPU tests that read it, which do not build for wasm32.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn buffers_made(&self) -> u64 {
+        self.pool.made
+    }
+
     fn create_bind_group_layout_entries(
         layout: impl Iterator<Item = (BindType, wgpu::ShaderStages)>,
     ) -> Vec<wgpu::BindGroupLayoutEntry> {
@@ -1195,6 +1219,10 @@ impl ResourcePool {
             let before = self.bufs.len();
             self.bufs.retain(|kept, _| !supersedes(&props, kept));
             self.released |= self.bufs.len() != before;
+        }
+        #[cfg(test)]
+        {
+            self.made += 1;
         }
         device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(name),

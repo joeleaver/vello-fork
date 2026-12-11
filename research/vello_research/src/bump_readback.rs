@@ -35,8 +35,9 @@ pub enum FrameCheck {
 /// frame does not redraw what it drew when that was a kept slice.
 pub(crate) const MAX_BUMP_READBACKS: usize = 64;
 
-/// A frame's allocation counters on their way back from the GPU. Dropping this
-/// frees the download.
+/// A frame's allocation counters on their way back from the GPU. Once read,
+/// the download goes back to the engine's pool for a later frame; dropped
+/// unread (pushed out, or its mapping failed), it is freed.
 pub(crate) struct BumpReadback {
     download: wgpu::Buffer,
     /// Set by the map callback: whether the download mapped.
@@ -155,19 +156,24 @@ impl Renderer {
         // there is no error: `Device::poll` panics, wgpu holding that fatal.
         let _ = device.poll(wgpu::PollType::Poll);
         while let Some(&mapped) = self.bump_readbacks.front().and_then(|r| r.mapped.get()) {
-            let readback = self.bump_readbacks.pop_front().expect("just looked at");
-            let bump = mapped
-                .then(|| read_bump_download(&readback.download))
-                .flatten();
+            let BumpReadback {
+                download,
+                config,
+                max_open_clips,
+                ..
+            } = self.bump_readbacks.pop_front().expect("just looked at");
+            let bump = mapped.then(|| read_bump_download(&download)).flatten();
             let Some(bump) = bump else {
                 // Nothing says this frame fitted.
                 log::warn!("vello: a frame's counters could not be read");
                 self.frame_lost = true;
                 continue;
             };
-            let config = &readback.config;
+            // Read and unmapped: the next frame's counters come back in it.
+            self.engine.recycle_download(download);
+            let config = &config;
             self.bump_reports
-                .record(&bump, config, readback.max_open_clips, max_bytes);
+                .record(&bump, config, max_open_clips, max_bytes);
             let (width, height) = (config.target_width, config.target_height);
             let had = vello_encoding::BumpSizes::of(config);
             // What the initial sizes are derived from, beside what the frame
@@ -182,7 +188,7 @@ impl Renderer {
             );
             match self
                 .bump_policy
-                .observe(config, &bump, readback.max_open_clips, max_bytes)
+                .observe(config, &bump, max_open_clips, max_bytes)
             {
                 Observed::Fitted => {}
                 Observed::TooLarge => log::warn!(
