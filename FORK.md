@@ -22,14 +22,14 @@ changes for the fork:
   step as the snapshot tests, where a snapshot failure hides their result.
 - **`cargo test (ubuntu-latest | macos-latest | windows-latest)`** and
   **`cargo test (wasm32, …)`** are the snapshot tests (`vello_tests`,
-  `vello_research_tests`), which compare renders against the PNGs in
+  `vello_research_tests`), which compare renders against the PNG files in
   `vello_tests/snapshots` and `research/vello_research_tests/snapshots`.
 - The Zulip failure notice runs only in `linebender/vello`, which has its
   secrets.
 
 ## Snapshot images live in Git LFS
 
-The snapshot PNGs are LFS objects (`.gitattributes`). CI fetches them from this
+The snapshot PNG files are LFS objects (`.gitattributes`). CI fetches them from this
 repository's own LFS store, in the `Prime LFS Cache` job, and caches them.
 
 Until 2026-12-10 that store was empty: the fork was made by pushing a clone,
