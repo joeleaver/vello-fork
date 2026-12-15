@@ -121,7 +121,8 @@ impl<CS: ColorSpace> From<PremulColor<CS>> for DrawColor {
 #[derive(Clone, Copy, Debug, Default, Zeroable, Pod)]
 #[repr(C)]
 pub struct DrawLinearGradient {
-    /// Ramp index.
+    /// Ramp index: the resolver writes the ramp's row, shifted left 3, with
+    /// its hard-stop flag in bit 2 and the extend mode in bits 0 and 1.
     pub index: u32,
     /// Start point.
     pub p0: [f32; 2],
@@ -133,7 +134,8 @@ pub struct DrawLinearGradient {
 #[derive(Clone, Copy, Debug, Default, Zeroable, Pod)]
 #[repr(C)]
 pub struct DrawRadialGradient {
-    /// Ramp index.
+    /// Ramp index: the resolver writes the ramp's row, shifted left 3, with
+    /// its hard-stop flag in bit 2 and the extend mode in bits 0 and 1.
     pub index: u32,
     /// Start point.
     pub p0: [f32; 2],
@@ -149,7 +151,8 @@ pub struct DrawRadialGradient {
 #[derive(Clone, Copy, Debug, Default, Zeroable, Pod)]
 #[repr(C)]
 pub struct DrawSweepGradient {
-    /// Ramp index.
+    /// Ramp index: the resolver writes the ramp's row, shifted left 3, with
+    /// its hard-stop flag in bit 2 and the extend mode in bits 0 and 1.
     pub index: u32,
     /// Center point.
     pub p0: [f32; 2],

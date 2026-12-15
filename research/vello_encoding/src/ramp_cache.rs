@@ -9,15 +9,39 @@ use peniko::color::cache_key::{BitEq, BitHash, CacheKey};
 use peniko::color::{HueDirection, Srgb};
 use peniko::{ColorStop, ColorStops, InterpolationAlphaSpace};
 
+/// Samples of a gradient's colour line in its ramp, at `i / (N_SAMPLES - 1)`.
 const N_SAMPLES: usize = 512;
+/// Texels a ramp takes in the gradient texture: its `N_SAMPLES` colours,
+/// then a hard-stop texel for each (see [`make_ramp`]).
+const ROW_LEN: usize = 2 * N_SAMPLES;
 const RETAINED_COUNT: usize = 64;
 
+/// The alpha of a hard-stop texel whose sample is the colour after the hard
+/// stop (`fine.wgsl`'s `ramp_texel` reads the one before from the sample
+/// before); [`SPLIT_SAMPLE_BEFORE`] for the colour before it, the one after
+/// coming from the sample after. A texel with no hard stop is 0.
+const SPLIT_SAMPLE_AFTER: u8 = 0xff;
+/// See [`SPLIT_SAMPLE_AFTER`].
+const SPLIT_SAMPLE_BEFORE: u8 = 0x80;
+
 /// Data and dimensions for a set of resolved gradient ramps.
+///
+/// Each row is one ramp: `width / 2` premultiplied RGBA8 colours, the
+/// colour line sampled evenly from 0 to 1, then as many hard-stop texels
+/// (rinch #3613).
 #[derive(Copy, Clone, Debug, Default)]
 pub struct Ramps<'a> {
     pub data: &'a [u32],
     pub width: u32,
     pub height: u32,
+}
+
+/// A ramp in the cache: its row in [`Ramps`], and whether any of its
+/// hard-stop texels marks a hard stop, so that the fine shader reads them.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RampRef {
+    pub(crate) id: u32,
+    pub(crate) hard_stops: bool,
 }
 
 /// Cache key for gradient color ramps based on color-affecting properties.
@@ -46,7 +70,7 @@ impl BitEq for GradientCacheKey {
 #[derive(Default)]
 pub(crate) struct RampCache {
     epoch: u64,
-    map: HashMap<CacheKey<GradientCacheKey>, (u32, u64)>,
+    map: HashMap<CacheKey<GradientCacheKey>, (RampRef, u64)>,
     data: Vec<u32>,
 }
 
@@ -55,8 +79,8 @@ impl RampCache {
         self.epoch += 1;
         if self.map.len() > RETAINED_COUNT {
             self.map
-                .retain(|_key, value| value.0 < RETAINED_COUNT as u32);
-            self.data.truncate(RETAINED_COUNT * N_SAMPLES);
+                .retain(|_key, value| value.0.id < RETAINED_COUNT as u32);
+            self.data.truncate(RETAINED_COUNT * ROW_LEN);
         }
     }
 
@@ -64,106 +88,149 @@ impl RampCache {
         &mut self,
         interpolation_alpha_space: InterpolationAlphaSpace,
         stops: &[ColorStop],
-    ) -> u32 {
+    ) -> RampRef {
         let key = CacheKey(GradientCacheKey {
             stops: stops.into(),
             interpolation_alpha_space,
         });
         if let Some(entry) = self.map.get_mut(&key) {
             entry.1 = self.epoch;
-            entry.0
-        } else if self.map.len() < RETAINED_COUNT {
-            let id = (self.data.len() / N_SAMPLES) as u32;
-            self.data
-                .extend(make_ramp(stops, interpolation_alpha_space));
-            self.map.insert(key, (id, self.epoch));
+            return entry.0;
+        }
+        let (row, hard_stops) = make_ramp(stops, interpolation_alpha_space);
+        let reuse = if self.map.len() < RETAINED_COUNT {
+            None
+        } else {
+            self.map
+                .iter()
+                .find(|(_, (_, epoch))| *epoch + 2 < self.epoch)
+                .map(|(stops, (ramp, _))| (stops.to_owned(), ramp.id))
+        };
+        let id = if let Some((old_stops, id)) = reuse {
+            self.map.remove(&old_stops);
+            let start = id as usize * ROW_LEN;
+            self.data[start..start + ROW_LEN].copy_from_slice(&row);
             id
         } else {
-            let mut reuse = None;
-            for (stops, (id, epoch)) in &self.map {
-                if *epoch + 2 < self.epoch {
-                    reuse = Some((stops.to_owned(), *id));
-                    break;
-                }
-            }
-            if let Some((old_stops, id)) = reuse {
-                self.map.remove(&old_stops);
-                let start = id as usize * N_SAMPLES;
-                for (dst, src) in self.data[start..start + N_SAMPLES]
-                    .iter_mut()
-                    .zip(make_ramp(stops, interpolation_alpha_space))
-                {
-                    *dst = src;
-                }
-                self.map.insert(key, (id, self.epoch));
-                id
-            } else {
-                let id = (self.data.len() / N_SAMPLES) as u32;
-                self.data
-                    .extend(make_ramp(stops, interpolation_alpha_space));
-                self.map.insert(key, (id, self.epoch));
-                id
-            }
-        }
+            let id = (self.data.len() / ROW_LEN) as u32;
+            self.data.extend_from_slice(&row);
+            id
+        };
+        let ramp = RampRef { id, hard_stops };
+        self.map.insert(key, (ramp, self.epoch));
+        ramp
     }
 
     pub(crate) fn ramps(&self) -> Ramps<'_> {
         Ramps {
             data: &self.data,
-            width: N_SAMPLES as u32,
-            height: (self.data.len() / N_SAMPLES) as u32,
+            width: ROW_LEN as u32,
+            height: (self.data.len() / ROW_LEN) as u32,
         }
     }
 }
 
+/// A stop's place on the ramp, in samples: sample `i` is at `i` here. The
+/// fine shader finds a pixel's place the same way, `t * (N_SAMPLES - 1)` in
+/// `f32`, so a pixel at a stop's offset is at the same place.
+fn place(offset: f32) -> f32 {
+    offset * (N_SAMPLES - 1) as f32
+}
+
+/// The ramp of `stops`, [`ROW_LEN`] texels, and whether it marks a hard stop.
+///
+/// The first [`N_SAMPLES`] texels are the colour line at evenly spaced
+/// places from 0 to 1, each the colour at that place. Where stops share an
+/// offset, a hard stop, the colour at the offset is the last of them, as in
+/// Skia and CSS (a line's colour at `t` is that of the stops at or before
+/// `t`); so the last sample, which `pad` reads at the end of the line and
+/// past it, is the last stop's colour, also where the line ends on a hard
+/// stop (the degenerate sweep in `encoding.rs` draws with one).
+///
+/// The fine shader reads the sample nearest a pixel's place on the line,
+/// which on its own moves a hard stop to halfway between two samples: up to
+/// half a sample early or late, and for a hard stop at 1 a pixel half a
+/// sample short of the end took the last colour (rinch #3613). So the next
+/// [`N_SAMPLES`] texels mark, for each sample, a hard stop among the places
+/// that read it (within half a sample of it): RGB is where, as a 24-bit
+/// fraction of the way from half a sample before it to half a sample after,
+/// and alpha says which side of the hard stop the sample's colour is,
+/// [`SPLIT_SAMPLE_AFTER`] or [`SPLIT_SAMPLE_BEFORE`]. A pixel on the other
+/// side reads the neighbouring sample on that side, the nearest sample of
+/// the colour it should have. A sample takes one hard stop: of hard stops
+/// less than a sample apart, the first is placed and the band between them
+/// is drawn as before. A hard stop exactly halfway between two samples needs
+/// no mark.
 fn make_ramp(
     stops: &[ColorStop],
     interpolation_alpha_space: InterpolationAlphaSpace,
-) -> impl Iterator<Item = u32> + '_ {
-    let mut last_u = 0.0;
-    let mut last_c = stops[0].color.to_alpha_color::<Srgb>();
-    let mut this_u = last_u;
-    let mut this_c = last_c;
+) -> (Vec<u32>, bool) {
+    let mut row = vec![0_u32; ROW_LEN];
+    let colour = |k: usize| stops[k].color.to_alpha_color::<Srgb>();
+    // `j` is the last stop at or before the sample, or the first stop while
+    // the sample is before it.
     let mut j = 0;
-    (0..N_SAMPLES).map(move |i| {
-        let u = (i as f32) / (N_SAMPLES - 1) as f32;
-        // The last sample is the colour at the end of the line and past it,
-        // where `pad` reads: the colour of the last stop, as in Skia and
-        // CSS, also where several stops end the line together (a hard stop
-        // at 1, which the degenerate sweep in `encoding.rs` draws with). So
-        // there it moves on through every stop at its offset, not only past
-        // the stops before it.
-        let last_sample = i == N_SAMPLES - 1;
-        while u > this_u || (last_sample && stops.get(j + 1).is_some_and(|s| s.offset <= u)) {
-            last_u = this_u;
-            last_c = this_c;
-            if let Some(s) = stops.get(j + 1) {
-                this_u = s.offset;
-                this_c = s.color.to_alpha_color::<Srgb>();
-                j += 1;
-            } else {
-                break;
-            }
+    for (i, texel) in row[..N_SAMPLES].iter_mut().enumerate() {
+        while stops
+            .get(j + 1)
+            .is_some_and(|s| place(s.offset) <= i as f32)
+        {
+            j += 1;
         }
-        let du = this_u - last_u;
-        let c = if du < 1e-9 {
-            this_c
-        } else {
-            let t = (u - last_u) / du;
-            match interpolation_alpha_space {
-                InterpolationAlphaSpace::Premultiplied => {
-                    last_c.lerp(this_c, t, HueDirection::default())
+        let c = match stops.get(j + 1) {
+            Some(next) if place(stops[j].offset) < i as f32 => {
+                let u = (i as f32) / (N_SAMPLES - 1) as f32;
+                let t = (u - stops[j].offset) / (next.offset - stops[j].offset);
+                let (a, b) = (colour(j), colour(j + 1));
+                match interpolation_alpha_space {
+                    InterpolationAlphaSpace::Premultiplied => a.lerp(b, t, HueDirection::default()),
+                    InterpolationAlphaSpace::Unpremultiplied => a + (b - a) * t,
                 }
-                InterpolationAlphaSpace::Unpremultiplied => last_c + (this_c - last_c) * t,
             }
+            _ => colour(j),
         };
-        c.premultiply().to_rgba8().to_u32()
-    })
+        *texel = c.premultiply().to_rgba8().to_u32();
+    }
+    let mut hard_stops = false;
+    let last_sample = (N_SAMPLES - 1) as f32;
+    for pair in stops.windows(2) {
+        let p = place(pair[0].offset);
+        // Not a hard stop, or one no pixel reaches: the shader's places run
+        // from 0 to the last sample.
+        if pair[1].offset != pair[0].offset || !(0.0..=last_sample).contains(&p) {
+            continue;
+        }
+        let x = (p + 0.5).floor();
+        // From half a sample before `x`, 0, to half a sample after, 1.
+        let at = p - x + 0.5;
+        let texel = &mut row[N_SAMPLES + x as usize];
+        if at == 0.0 || *texel != 0 {
+            continue;
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "`at` is in 0..1, so this is in 0..2^24"
+        )]
+        let fraction = (f64::from(at) * f64::from(1_u32 << 24)).floor() as u32;
+        // The same test as the colours' above: is the sample at or past the
+        // hard stop?
+        let side = if p <= x {
+            SPLIT_SAMPLE_AFTER
+        } else {
+            SPLIT_SAMPLE_BEFORE
+        };
+        let [r, g, b, _] = fraction.to_le_bytes();
+        // In the texture's byte order, as `Rgba8::to_u32` packs a colour.
+        *texel = u32::from_ne_bytes([r, g, b, side]);
+        hard_stops = true;
+    }
+    (row, hard_stops)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{N_SAMPLES, make_ramp};
+    use super::{N_SAMPLES, ROW_LEN, SPLIT_SAMPLE_AFTER, SPLIT_SAMPLE_BEFORE, make_ramp};
     use peniko::color::{AlphaColor, DynamicColor, Srgb, palette};
     use peniko::{ColorStop, InterpolationAlphaSpace};
 
@@ -191,8 +258,8 @@ mod tests {
             InterpolationAlphaSpace::Unpremultiplied,
         ] {
             let stops = [stop(0.0, red), stop(1.0, red), stop(1.0, blue)];
-            let ramp: Vec<u32> = make_ramp(&stops, space).collect();
-            assert_eq!(ramp.len(), N_SAMPLES);
+            let (ramp, _) = make_ramp(&stops, space);
+            assert_eq!(ramp.len(), ROW_LEN);
             assert_eq!(
                 ramp[N_SAMPLES - 1],
                 texel(blue),
@@ -209,10 +276,106 @@ mod tests {
     fn a_single_last_stop_still_ends_the_line() {
         let (red, blue) = (palette::css::RED, palette::css::BLUE);
         let space = InterpolationAlphaSpace::Premultiplied;
-        let ramp: Vec<u32> = make_ramp(&[stop(0.0, red), stop(1.0, blue)], space).collect();
+        let (ramp, hard_stops) = make_ramp(&[stop(0.0, red), stop(1.0, blue)], space);
+        assert!(!hard_stops);
+        assert!(
+            ramp[N_SAMPLES..].iter().all(|&t| t == 0),
+            "no hard-stop texel"
+        );
         assert_eq!(ramp[N_SAMPLES - 1], texel(blue));
-        let ramp: Vec<u32> = make_ramp(&[stop(0.0, red), stop(0.5, blue)], space).collect();
+        let (ramp, _) = make_ramp(&[stop(0.0, red), stop(0.5, blue)], space);
         assert_eq!(ramp[N_SAMPLES - 1], texel(blue));
         assert_eq!(ramp[N_SAMPLES / 2 + 1], texel(blue));
+    }
+
+    /// The hard-stop texel of sample `i`: where in it, as a fraction, and
+    /// its side byte; `None` for a texel with no hard stop.
+    fn split(ramp: &[u32], i: usize) -> Option<(f64, u8)> {
+        let [r, g, b, side] = ramp[N_SAMPLES + i].to_ne_bytes();
+        let fraction = u32::from_le_bytes([r, g, b, 0]);
+        (side != 0).then(|| (f64::from(fraction) / f64::from(1_u32 << 24), side))
+    }
+
+    /// The red-blue line with a hard stop at `offset`, its ramp.
+    fn hard_stop_at(offset: f32) -> (Vec<u32>, bool) {
+        let (red, blue) = (palette::css::RED, palette::css::BLUE);
+        let stops = [
+            stop(0.0, red),
+            stop(offset, red),
+            stop(offset, blue),
+            stop(1.0, blue),
+        ];
+        make_ramp(&stops, InterpolationAlphaSpace::Premultiplied)
+    }
+
+    /// A hard stop at 1, the degenerate sweep's (rinch #3613): sample 511
+    /// is the last colour and reads from its middle on, where the line
+    /// reaches 1; short of it, the sample before.
+    #[test]
+    fn a_hard_stop_at_the_end_is_marked_halfway_through_the_last_sample() {
+        let (ramp, hard_stops) = hard_stop_at(1.0);
+        assert!(hard_stops);
+        assert_eq!(split(&ramp, N_SAMPLES - 1), Some((0.5, SPLIT_SAMPLE_AFTER)));
+        assert_eq!(ramp[N_SAMPLES - 1], texel(palette::css::BLUE));
+        assert_eq!(ramp[N_SAMPLES - 2], texel(palette::css::RED));
+        assert!((0..N_SAMPLES - 1).all(|i| split(&ramp, i).is_none()));
+    }
+
+    /// A hard stop between samples, at 153.3 samples: sample 153 is red,
+    /// before it, and its texel marks the stop 0.8 of the way through it,
+    /// so places from 153.3 to 153.5 read blue from sample 154. Before
+    /// rinch #3613 they read sample 153's red.
+    #[test]
+    fn a_hard_stop_between_samples_is_marked_where_it_is() {
+        let offset = 153.3 / 511.0;
+        let (ramp, hard_stops) = hard_stop_at(offset);
+        assert!(hard_stops);
+        let (at, side) = split(&ramp, 153).expect("sample 153 marks the hard stop");
+        assert_eq!(side, SPLIT_SAMPLE_BEFORE);
+        let place = f64::from(offset * 511.0);
+        assert!((at - (place - 152.5)).abs() < 1e-6, "{at}");
+        assert_eq!(ramp[153], texel(palette::css::RED));
+        assert_eq!(ramp[154], texel(palette::css::BLUE));
+        assert_eq!(ramp[N_SAMPLES..].iter().filter(|&&t| t != 0).count(), 1);
+    }
+
+    /// A hard stop at a sample, 0: the sample is the colour after it, as
+    /// Skia's colour at a hard stop is, and the texel marks it halfway.
+    #[test]
+    fn a_hard_stop_at_a_sample_takes_the_colour_after_it() {
+        let (ramp, hard_stops) = hard_stop_at(0.0);
+        assert!(hard_stops);
+        assert_eq!(ramp[0], texel(palette::css::BLUE));
+        assert_eq!(split(&ramp, 0), Some((0.5, SPLIT_SAMPLE_AFTER)));
+    }
+
+    /// A hard stop halfway between two samples, at 0.5 (255.5 samples), is
+    /// where reading the nearest sample already changes colour: no mark,
+    /// and the shader reads no hard-stop texel for the ramp.
+    #[test]
+    fn a_hard_stop_halfway_between_samples_needs_no_mark() {
+        let (ramp, hard_stops) = hard_stop_at(0.5);
+        assert!(!hard_stops);
+        assert_eq!(ramp[255], texel(palette::css::RED));
+        assert_eq!(ramp[256], texel(palette::css::BLUE));
+    }
+
+    /// Of two hard stops in one sample's reach, the first is marked.
+    #[test]
+    fn a_sample_marks_one_hard_stop() {
+        let (red, green, blue) = (palette::css::RED, palette::css::LIME, palette::css::BLUE);
+        let (a, b) = (100.1 / 511.0, 100.3 / 511.0);
+        let stops = [
+            stop(0.0, red),
+            stop(a, red),
+            stop(a, green),
+            stop(b, green),
+            stop(b, blue),
+        ];
+        let (ramp, hard_stops) = make_ramp(&stops, InterpolationAlphaSpace::Premultiplied);
+        assert!(hard_stops);
+        let (at, side) = split(&ramp, 100).unwrap();
+        assert_eq!(side, SPLIT_SAMPLE_BEFORE);
+        assert!((at - 0.6).abs() < 1e-4, "{at}");
     }
 }
