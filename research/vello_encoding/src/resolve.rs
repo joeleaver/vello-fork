@@ -10,7 +10,7 @@ use super::{DrawTag, Encoding, PathTag, StreamOffsets, Style, Transform};
 
 use crate::glyph_cache::GlyphCache;
 use crate::image_cache::{ImageCache, Images};
-use crate::ramp_cache::{RampCache, Ramps};
+use crate::ramp_cache::{RampCache, RampRef, Ramps};
 
 /// Layout of a packed encoding.
 #[derive(Clone, Copy, Debug, Default, Zeroable, Pod)]
@@ -288,7 +288,7 @@ impl Resolver {
                 match patch {
                     ResolvedPatch::Ramp {
                         draw_data_offset,
-                        ramp_id,
+                        ramp,
                         extend,
                     } => {
                         if pos < *draw_data_offset {
@@ -296,7 +296,10 @@ impl Resolver {
                                 &encoding.draw_data[pos..*draw_data_offset],
                             ));
                         }
-                        let index_mode = (ramp_id << 2) | *extend as u32;
+                        // The ramp's row, whether the fine shader reads its
+                        // hard-stop texels (rinch #3613), and the extend mode.
+                        let index_mode =
+                            (ramp.id << 3) | (u32::from(ramp.hard_stops) << 2) | *extend as u32;
                         data.extend_from_slice(bytemuck::bytes_of(&index_mode));
                         pos = *draw_data_offset + 1;
                     }
@@ -430,13 +433,13 @@ impl Resolver {
                     extend,
                     interpolation_alpha_space,
                 } => {
-                    let ramp_id = self.ramp_cache.add(
+                    let ramp = self.ramp_cache.add(
                         *interpolation_alpha_space,
                         &resources.color_stops[stops.clone()],
                     );
                     self.patches.push(ResolvedPatch::Ramp {
                         draw_data_offset: *draw_data_offset + sizes.draw_data,
-                        ramp_id,
+                        ramp,
                         extend: *extend,
                     });
                 }
@@ -594,8 +597,8 @@ enum ResolvedPatch {
     Ramp {
         /// Offset to the ramp id in draw data stream.
         draw_data_offset: usize,
-        /// Resolved ramp index.
-        ramp_id: u32,
+        /// Resolved ramp.
+        ramp: RampRef,
         /// Extend mode for the gradient.
         extend: Extend,
     },

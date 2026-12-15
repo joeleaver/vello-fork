@@ -772,18 +772,20 @@ fn read_blur_rect(cmd_ix: u32) -> CmdBlurRect {
 
 fn read_lin_grad(cmd_ix: u32) -> CmdLinGrad {
     let index_mode = ptcl[cmd_ix + 1u];
-    let index = index_mode >> 2u;
+    let index = index_mode >> 3u;
+    let hard_stops = (index_mode & 0x4u) != 0u;
     let extend_mode = index_mode & 0x3u;
     let info_offset = ptcl[cmd_ix + 2u];
     let line_x = bitcast<f32>(info[info_offset]);
     let line_y = bitcast<f32>(info[info_offset + 1u]);
     let line_c = bitcast<f32>(info[info_offset + 2u]);
-    return CmdLinGrad(index, extend_mode, line_x, line_y, line_c);
+    return CmdLinGrad(index, hard_stops, extend_mode, line_x, line_y, line_c);
 }
 
 fn read_rad_grad(cmd_ix: u32) -> CmdRadGrad {
     let index_mode = ptcl[cmd_ix + 1u];
-    let index = index_mode >> 2u;
+    let index = index_mode >> 3u;
+    let hard_stops = (index_mode & 0x4u) != 0u;
     let extend_mode = index_mode & 0x3u;
     let info_offset = ptcl[cmd_ix + 2u];
     let m0 = bitcast<f32>(info[info_offset]);
@@ -797,12 +799,13 @@ fn read_rad_grad(cmd_ix: u32) -> CmdRadGrad {
     let flags_kind = info[info_offset + 8u];
     let flags = flags_kind >> 3u;
     let kind = flags_kind & 0x7u;
-    return CmdRadGrad(index, extend_mode, matrx, xlat, focal_x, radius, kind, flags);
+    return CmdRadGrad(index, hard_stops, extend_mode, matrx, xlat, focal_x, radius, kind, flags);
 }
 
 fn read_sweep_grad(cmd_ix: u32) -> CmdSweepGrad {
     let index_mode = ptcl[cmd_ix + 1u];
-    let index = index_mode >> 2u;
+    let index = index_mode >> 3u;
+    let hard_stops = (index_mode & 0x4u) != 0u;
     let extend_mode = index_mode & 0x3u;
     let info_offset = ptcl[cmd_ix + 2u];
     let m0 = bitcast<f32>(info[info_offset]);
@@ -813,7 +816,7 @@ fn read_sweep_grad(cmd_ix: u32) -> CmdSweepGrad {
     let xlat = vec2(bitcast<f32>(info[info_offset + 4u]), bitcast<f32>(info[info_offset + 5u]));
     let t0 = bitcast<f32>(info[info_offset + 6u]);
     let t1 = bitcast<f32>(info[info_offset + 7u]);
-    return CmdSweepGrad(index, extend_mode, matrx, xlat, t0, t1);
+    return CmdSweepGrad(index, hard_stops, extend_mode, matrx, xlat, t0, t1);
 }
 
 fn read_image(cmd_ix: u32) -> CmdImage {
@@ -959,6 +962,39 @@ fn extend_mode_normalized(t: f32, mode: u32) -> f32 {
             return abs(t - 2.0 * round(0.5 * t));
         }
     }
+}
+
+// The colour of ramp `row` at `t` on its colour line, 0 to 1 (rinch #3613).
+//
+// The ramp's first GRADIENT_WIDTH texels sample the line evenly; the nearest
+// sample is read. On its own that moves a hard stop, where the colour changes
+// at once, to halfway between two samples, up to half a sample from where it
+// is: for a hard stop at 1, the last colour started half a sample early. A
+// ramp with `hard_stops` marks them in the next GRADIENT_WIDTH texels, one for
+// each sample (`vello_encoding`'s `make_ramp`): RGB is where the hard stop is,
+// a 24-bit fraction of the way from half a sample before the sample to half a
+// sample after, and alpha says whether the sample's colour is the one after
+// the hard stop (1) or before it (0.5), or that there is none (0). A place on
+// the other side of the hard stop reads the next sample on that side.
+fn ramp_texel(t: f32, row: u32, hard_stops: bool) -> vec4<f32> {
+    let place = t * f32(GRADIENT_WIDTH - 1);
+    // Half up, as `make_ramp` assigns a hard stop to a sample; clamped, as
+    // `t` (0 to 1) may be NaN.
+    let x = clamp(i32(floor(place + 0.5)), 0, GRADIENT_WIDTH - 1);
+    var texel_x = x;
+    if hard_stops {
+        let mark = textureLoad(gradients, vec2(x + GRADIENT_WIDTH, i32(row)), 0);
+        if mark.a != 0.0 {
+            let bytes = vec3<u32>(round(mark.rgb * 255.0));
+            let at = f32(bytes.r | (bytes.g << 8u) | (bytes.b << 16u)) / 16777216.0;
+            let after = place - f32(x) + 0.5 >= at;
+            let sample_after = mark.a > 0.75;
+            if after != sample_after {
+                texel_x = x + select(-1, 1, after);
+            }
+        }
+    }
+    return textureLoad(gradients, vec2(clamp(texel_x, 0, GRADIENT_WIDTH - 1), i32(row)), 0);
 }
 
 fn extend_mode(t: f32, mode: u32, max: f32) -> f32 {
@@ -1351,8 +1387,8 @@ fn main(
                 let d = lin.line_x * (xy.x + 0.5) + lin.line_y * (xy.y + 0.5) + lin.line_c;
                 for (var i = 0u; i < PIXELS_PER_THREAD; i += 1u) {
                     let my_d = d + lin.line_x * f32(i);
-                    let x = i32(round(extend_mode_normalized(my_d, lin.extend_mode) * f32(GRADIENT_WIDTH - 1)));
-                    let fg_rgba = textureLoad(gradients, vec2(x, i32(lin.index)), 0);
+                    let t = extend_mode_normalized(my_d, lin.extend_mode);
+                    let fg_rgba = ramp_texel(t, lin.index, lin.hard_stops);
                     let fg_i = fg_rgba * area[i];
                     rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
                 }
@@ -1396,8 +1432,7 @@ fn main(
                     if is_valid {
                         t = extend_mode_normalized(focal_x + t_sign * t, rad.extend_mode);
                         t = select(t, 1.0 - t, is_swapped);
-                        let x = i32(round(t * f32(GRADIENT_WIDTH - 1)));
-                        let fg_rgba = textureLoad(gradients, vec2(x, i32(rad.index)), 0);
+                        let fg_rgba = ramp_texel(t, rad.index, rad.hard_stops);
                         let fg_i = fg_rgba * area[i];
                         rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
                     }
@@ -1431,8 +1466,7 @@ fn main(
                     phi = select(phi, 0.0, phi != phi); // check for NaN
                     phi = (phi - sweep.t0) * scale;
                     let t = extend_mode_normalized(phi, sweep.extend_mode);
-                    let ramp_x = i32(round(t * f32(GRADIENT_WIDTH - 1)));
-                    let fg_rgba = textureLoad(gradients, vec2(ramp_x, i32(sweep.index)), 0);
+                    let fg_rgba = ramp_texel(t, sweep.index, sweep.hard_stops);
                     let fg_i = fg_rgba * area[i];
                     rgba[i] = rgba[i] * (1.0 - fg_i.a) + fg_i;
                 }

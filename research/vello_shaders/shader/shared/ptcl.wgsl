@@ -66,6 +66,8 @@ struct CmdBlurRect {
 
 struct CmdLinGrad {
     index: u32,
+    // Whether the ramp marks a hard stop (fine.wgsl's `ramp_texel`).
+    hard_stops: bool,
     extend_mode: u32,
     line_x: f32,
     line_y: f32,
@@ -74,6 +76,8 @@ struct CmdLinGrad {
 
 struct CmdRadGrad {
     index: u32,
+    // Whether the ramp marks a hard stop (fine.wgsl's `ramp_texel`).
+    hard_stops: bool,
     extend_mode: u32,
     matrx: vec4<f32>,
     xlat: vec2<f32>,
@@ -85,6 +89,8 @@ struct CmdRadGrad {
 
 struct CmdSweepGrad {
     index: u32,
+    // Whether the ramp marks a hard stop (fine.wgsl's `ramp_texel`).
+    hard_stops: bool,
     extend_mode: u32,
     matrx: vec4<f32>,
     xlat: vec2<f32>,
