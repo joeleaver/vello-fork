@@ -22,8 +22,8 @@ use skrifa::{
 use vello_encoding::Transform;
 
 const BOUND: f64 = 100_000.;
-// Hack: If we don't have a clip box, we guess a rectangle (in device space)
-// we hope is big enough
+// Hack: If we don't have a clip box, we guess a rectangle (in font units,
+// past any coordinate a glyph can have) we hope is big enough
 const DEFAULT_CLIP_RECT: Rect = Rect::new(-BOUND, -BOUND, BOUND, BOUND);
 
 /// An adapter from [`Scene`] to [`ColorPainter`].
@@ -34,12 +34,15 @@ pub(crate) struct DrawColorGlyphs<'a> {
     outlines: &'a OutlineGlyphCollection<'a>,
     /// The area a `fill` covers and a blend layer bounds, in device space:
     /// the bounding box of the outermost clip box under the transform it was
-    /// pushed with, else [`DEFAULT_CLIP_RECT`]. The clip layers pushed
-    /// around a fill do the clipping; this only has to cover them. It was
-    /// kept in font units and filled untransformed (rinch #3153), so a fill
-    /// under a clip box landed on the rectangle's font-unit numbers in
-    /// device pixels, and away from the origin missed the glyph.
+    /// pushed with, else [`default_clip_box`](Self::default_clip_box). The
+    /// clip layers pushed around a fill do the clipping; this only has to
+    /// cover them. It was kept in font units and filled untransformed (rinch
+    /// #3153), so a fill under a clip box landed on the rectangle's font-unit
+    /// numbers in device pixels, and away from the origin missed the glyph.
     clip_box: Rect,
+    /// [`DEFAULT_CLIP_RECT`] under the glyph's own transform, in device
+    /// space: the area of a glyph with no clip box, wherever it is drawn.
+    default_clip_box: Rect,
     clip_depth: u32,
     /// The clip and blend layers pushed and not yet popped.
     pub(crate) open_layers: u32,
@@ -59,12 +62,14 @@ impl<'a> DrawColorGlyphs<'a> {
         location: LocationRef<'a>,
         foreground_brush: BrushRef<'a>,
     ) -> Self {
+        let default_clip_box = transform.transform_rect_bbox(DEFAULT_CLIP_RECT);
         Self {
             scene,
             transform_stack: vec![Transform::from_kurbo(&transform)],
             cpal,
             outlines,
-            clip_box: DEFAULT_CLIP_RECT,
+            clip_box: default_clip_box,
+            default_clip_box,
             clip_depth: 0,
             open_layers: 0,
             location,
@@ -149,7 +154,7 @@ impl ColorPainter for DrawColorGlyphs<'_> {
         self.open_layers = self.open_layers.saturating_sub(1);
         self.clip_depth -= 1;
         if self.clip_depth == 0 {
-            self.clip_box = DEFAULT_CLIP_RECT;
+            self.clip_box = self.default_clip_box;
         }
     }
 
