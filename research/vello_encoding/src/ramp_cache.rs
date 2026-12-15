@@ -165,10 +165,10 @@ fn place(offset: f32) -> f32 {
 /// it can be the colour of the band past both, and a mark sending a pixel to
 /// it would draw the bands out of order. Such a hard stop is not marked, and
 /// changes colour at the half sample as before; so is the second of two
-/// hard stops a sample takes, which has one mark. A band narrower than a
-/// sample (1/511 of the line) between two hard stops may so be drawn
-/// narrower than it is, or not at all, as before rinch #3613, but always
-/// between the colours either side of it.
+/// hard stops a sample takes, which has one mark. A band between two hard
+/// stops less than a sample apart (1/511 of the line) may so be drawn
+/// narrower than it is, or not at all where no sample lies in it, as before
+/// rinch #3613, but always between the colours either side of it.
 fn make_ramp(
     stops: &[ColorStop],
     interpolation_alpha_space: InterpolationAlphaSpace,
@@ -425,6 +425,18 @@ mod tests {
         assert_eq!(side, SPLIT_SAMPLE_BEFORE);
         assert!((at - 0.8).abs() < 1e-4, "{at}");
         assert_eq!(ramp[N_SAMPLES..].iter().filter(|&&t| t != 0).count(), 1);
+    }
+
+    /// A hard stop on the neighbour sample counts as between: at 100.3 and
+    /// 101, sample 101 is the colour after the second (blue), so a mark for
+    /// the first would send pixels from 100.3 to blue across the green band.
+    /// Neither is marked, and red meets blue at 100.5.
+    #[test]
+    fn a_hard_stop_on_the_neighbour_sample_is_between() {
+        let (ramp, hard_stops) = two_hard_stops(100.3, 101.0);
+        assert!(!hard_stops);
+        assert_eq!(ramp[100], texel(palette::css::RED));
+        assert_eq!(ramp[101], texel(palette::css::BLUE));
     }
 
     /// Hard stops more than a sample apart are both marked.
