@@ -1,0 +1,384 @@
+// Copyright 2022 the Vello Authors
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+
+//! [`DrawColorGlyphs`], which paints a COLR glyph's paint graph into a
+//! [`Scene`] for [`DrawGlyphs`](super::DrawGlyphs).
+
+use super::Scene;
+use peniko::{
+    Brush, BrushRef, ColorStop, ColorStops, ColorStopsSource, Compose, Extend, Fill, Gradient,
+    color::{AlphaColor, DynamicColor, Srgb, palette},
+    kurbo::{Affine, BezPath, Point, Rect},
+};
+use skrifa::{
+    GlyphId, OutlineGlyphCollection,
+    color::ColorPainter,
+    instance::LocationRef,
+    outline::{DrawSettings, OutlinePen},
+    prelude::Size,
+    raw::tables::cpal::Cpal,
+};
+use vello_encoding::Transform;
+
+const BOUND: f64 = 100_000.;
+// Hack: If we don't have a clip box, we guess a rectangle we hope is big enough
+const DEFAULT_CLIP_RECT: Rect = Rect::new(-BOUND, -BOUND, BOUND, BOUND);
+
+/// An adapter from [`Scene`] to [`ColorPainter`].
+pub(crate) struct DrawColorGlyphs<'a> {
+    scene: &'a mut Scene,
+    transform_stack: Vec<Transform>,
+    cpal: &'a Cpal<'a>,
+    outlines: &'a OutlineGlyphCollection<'a>,
+    clip_box: Rect,
+    clip_depth: u32,
+    /// The clip and blend layers pushed and not yet popped.
+    pub(crate) open_layers: u32,
+    location: LocationRef<'a>,
+    foreground_brush: BrushRef<'a>,
+}
+
+impl<'a> DrawColorGlyphs<'a> {
+    /// A painter into `scene`, under `transform`, with `cpal`'s colours,
+    /// the face's `outlines` for clip and fill glyphs, at `location`, and
+    /// `foreground_brush` for the text colour.
+    pub(crate) fn new(
+        scene: &'a mut Scene,
+        cpal: &'a Cpal<'a>,
+        outlines: &'a OutlineGlyphCollection<'a>,
+        transform: Affine,
+        location: LocationRef<'a>,
+        foreground_brush: BrushRef<'a>,
+    ) -> Self {
+        Self {
+            scene,
+            transform_stack: vec![Transform::from_kurbo(&transform)],
+            cpal,
+            outlines,
+            clip_box: DEFAULT_CLIP_RECT,
+            clip_depth: 0,
+            open_layers: 0,
+            location,
+            foreground_brush,
+        }
+    }
+
+    /// Paint `colr` into the scene. `GlyphSources::get` names COLR only for
+    /// a glyph skrifa paints without an error, so an error here is not
+    /// expected; if one comes, the traversal stopped part way, and the
+    /// layers it left open are popped so that what follows in the scene is
+    /// not drawn inside them. What it drew before the error stays (#3155:
+    /// this used to unwrap, and a broken font panicked the renderer).
+    pub(crate) fn paint(&mut self, colr: &skrifa::color::ColorGlyph<'_>) {
+        let location = self.location;
+        if let Err(error) = colr.paint(location, self) {
+            log::warn!("Color Glyph (emoji) rendering: paint failed: {error}");
+            for _ in 0..self.open_layers {
+                self.scene.pop_layer();
+            }
+            self.open_layers = 0;
+        }
+    }
+}
+
+impl ColorPainter for DrawColorGlyphs<'_> {
+    fn push_transform(&mut self, transform: skrifa::color::Transform) {
+        let transform = conv_skrifa_transform(transform);
+        let prior_transform = self.last_transform();
+        self.transform_stack.push(prior_transform * transform);
+    }
+
+    fn pop_transform(&mut self) {
+        self.transform_stack.pop();
+    }
+
+    fn push_clip_glyph(&mut self, glyph_id: GlyphId) {
+        // A clip glyph with no outline, or one that does not draw, clips to
+        // nothing, as Chrome clips to an empty path: the paint under it
+        // draws nothing, and the `pop_clip` skrifa sends for it pops this
+        // layer. (It used to push no layer, so its fill covered the whole
+        // clip box and its `pop_clip` popped the clip around it.)
+        let mut path = BezPathOutline(BezPath::new());
+        match self.outlines.get(glyph_id) {
+            Some(outline) => {
+                let draw_settings = DrawSettings::unhinted(Size::unscaled(), self.location);
+                if outline.draw(draw_settings, &mut path).is_err() {
+                    path.0 = BezPath::new();
+                }
+            }
+            None => {
+                log::warn!("Color Glyph (emoji) rendering: Color Glyph references missing outline");
+            }
+        }
+        self.clip_depth += 1;
+        self.open_layers += 1;
+        self.scene
+            .push_clip_layer(Fill::NonZero, self.last_transform().to_kurbo(), &path.0);
+    }
+
+    fn push_clip_box(&mut self, clip_box: skrifa::raw::types::BoundingBox<f32>) {
+        let clip_box = Rect::new(
+            clip_box.x_min.into(),
+            clip_box.y_min.into(),
+            clip_box.x_max.into(),
+            clip_box.y_max.into(),
+        );
+        if self.clip_depth == 0 {
+            self.clip_box = clip_box;
+        }
+        self.clip_depth += 1;
+        self.open_layers += 1;
+        self.scene
+            .push_clip_layer(Fill::NonZero, self.last_transform().to_kurbo(), &clip_box);
+    }
+
+    fn pop_clip(&mut self) {
+        self.scene.pop_layer();
+        self.open_layers = self.open_layers.saturating_sub(1);
+        self.clip_depth -= 1;
+        if self.clip_depth == 0 {
+            self.clip_box = DEFAULT_CLIP_RECT;
+        }
+    }
+
+    fn fill(&mut self, brush: skrifa::color::Brush<'_>) {
+        let brush = conv_brush(brush, self.cpal, self.foreground_brush);
+        self.scene.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            &brush,
+            Some(self.last_transform().to_kurbo()),
+            &self.clip_box,
+        );
+    }
+
+    fn push_layer(&mut self, composite: skrifa::color::CompositeMode) {
+        let blend = match composite {
+            skrifa::color::CompositeMode::Clear => Compose::Clear,
+            skrifa::color::CompositeMode::Src => Compose::Copy,
+            skrifa::color::CompositeMode::Dest => Compose::Dest,
+            skrifa::color::CompositeMode::SrcOver => Compose::SrcOver,
+            skrifa::color::CompositeMode::DestOver => Compose::DestOver,
+            skrifa::color::CompositeMode::SrcIn => Compose::SrcIn,
+            skrifa::color::CompositeMode::DestIn => Compose::DestIn,
+            skrifa::color::CompositeMode::SrcOut => Compose::SrcOut,
+            skrifa::color::CompositeMode::DestOut => Compose::DestOut,
+            skrifa::color::CompositeMode::SrcAtop => Compose::SrcAtop,
+            skrifa::color::CompositeMode::DestAtop => Compose::DestAtop,
+            skrifa::color::CompositeMode::Xor => Compose::Xor,
+            skrifa::color::CompositeMode::Plus => Compose::Plus,
+            // TODO:
+            _ => Compose::SrcOver,
+        };
+        self.open_layers += 1;
+        self.scene.push_layer(
+            Fill::NonZero,
+            blend,
+            1.0,
+            self.last_transform().to_kurbo(),
+            &self.clip_box,
+        );
+    }
+
+    fn pop_layer(&mut self) {
+        self.scene.pop_layer();
+        self.open_layers = self.open_layers.saturating_sub(1);
+    }
+
+    fn fill_glyph(
+        &mut self,
+        glyph_id: GlyphId,
+        brush_transform: Option<skrifa::color::Transform>,
+        brush: skrifa::color::Brush<'_>,
+    ) {
+        let Some(outline) = self.outlines.get(glyph_id) else {
+            log::warn!("Color Glyph (emoji) rendering: Color Glyph references missing outline");
+            return;
+        };
+
+        let mut path = BezPathOutline(BezPath::new());
+        let draw_settings = DrawSettings::unhinted(Size::unscaled(), self.location);
+
+        let Ok(_) = outline.draw(draw_settings, &mut path) else {
+            return;
+        };
+
+        let transform = self.last_transform();
+        self.scene.fill(
+            Fill::NonZero,
+            transform.to_kurbo(),
+            &conv_brush(brush, self.cpal, self.foreground_brush),
+            brush_transform
+                .map(conv_skrifa_transform)
+                .map(|it| it.to_kurbo()),
+            &path.0,
+        );
+    }
+}
+
+struct BezPathOutline(BezPath);
+
+impl OutlinePen for BezPathOutline {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to(Point::new(x.into(), y.into()));
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to(Point::new(x.into(), y.into()));
+    }
+
+    fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
+        self.0.quad_to(
+            Point::new(cx0.into(), cy0.into()),
+            Point::new(x.into(), y.into()),
+        );
+    }
+
+    fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
+        self.0.curve_to(
+            Point::new(cx0.into(), cy0.into()),
+            Point::new(cx1.into(), cy1.into()),
+            Point::new(x.into(), y.into()),
+        );
+    }
+
+    fn close(&mut self) {
+        self.0.close_path();
+    }
+}
+
+impl DrawColorGlyphs<'_> {
+    fn last_transform(&self) -> Transform {
+        self.transform_stack
+            .last()
+            .copied()
+            .unwrap_or(Transform::IDENTITY)
+    }
+}
+
+fn conv_skrifa_transform(transform: skrifa::color::Transform) -> Transform {
+    Transform {
+        matrix: [transform.xx, transform.yx, transform.xy, transform.yy],
+        translation: [transform.dx, transform.dy],
+    }
+}
+
+fn conv_brush(
+    brush: skrifa::color::Brush<'_>,
+    cpal: &Cpal<'_>,
+    foreground_brush: BrushRef<'_>,
+) -> Brush {
+    match brush {
+        skrifa::color::Brush::Solid {
+            palette_index,
+            alpha,
+        } => color_index(cpal, palette_index)
+            .map(|it| Brush::Solid(it.multiply_alpha(alpha)))
+            .unwrap_or(foreground_brush.to_owned().multiply_alpha(alpha)),
+
+        skrifa::color::Brush::LinearGradient {
+            p0,
+            p1,
+            color_stops,
+            extend,
+        } => Brush::Gradient(
+            Gradient::new_linear(conv_point(p0), conv_point(p1))
+                .with_extend(conv_extend(extend))
+                .with_stops(ColorStopsConverter(color_stops, cpal, foreground_brush)),
+        ),
+        skrifa::color::Brush::RadialGradient {
+            c0,
+            r0,
+            c1,
+            r1,
+            color_stops,
+            extend,
+        } => Brush::Gradient(
+            Gradient::new_two_point_radial(conv_point(c0), r0, conv_point(c1), r1)
+                .with_extend(conv_extend(extend))
+                .with_stops(ColorStopsConverter(color_stops, cpal, foreground_brush)),
+        ),
+        skrifa::color::Brush::SweepGradient {
+            c0,
+            start_angle,
+            end_angle,
+            color_stops,
+            extend,
+        } => Brush::Gradient(
+            // TODO: This is upside-down, see
+            // https://github.com/linebender/vello/pull/1221
+            Gradient::new_sweep(
+                conv_point(c0),
+                start_angle.to_radians(),
+                end_angle.to_radians(),
+            )
+            .with_extend(conv_extend(extend))
+            .with_stops(ColorStopsConverter(color_stops, cpal, foreground_brush)),
+        ),
+    }
+}
+
+// The OpenType color palette is defined to be using the sRGB color space.
+// <https://learn.microsoft.com/en-us/typography/opentype/spec/cpal#palette-entries-and-color-records>
+fn color_index(cpal: &'_ Cpal<'_>, palette_index: u16) -> Option<AlphaColor<Srgb>> {
+    // The "application determined" foreground color should be used
+    // This will be handled by the caller
+    if palette_index == 0xFFFF {
+        return None;
+    }
+    let actual_colors = cpal.color_records_array().unwrap().unwrap();
+    // TODO: Error reporting in the `None` case
+    let color = actual_colors.get(usize::from(palette_index))?;
+    Some(AlphaColor::<Srgb>::from_rgba8(
+        color.red,
+        color.green,
+        color.blue,
+        color.alpha,
+    ))
+}
+
+fn conv_point(point: skrifa::raw::types::Point<f32>) -> Point {
+    Point::new(point.x.into(), point.y.into())
+}
+
+fn conv_extend(extend: skrifa::color::Extend) -> Extend {
+    match extend {
+        skrifa::color::Extend::Pad => Extend::Pad,
+        skrifa::color::Extend::Repeat => Extend::Repeat,
+        skrifa::color::Extend::Reflect => Extend::Reflect,
+        // TODO: Error reporting on unknown variant?
+        _ => Extend::Pad,
+    }
+}
+
+struct ColorStopsConverter<'a>(&'a [skrifa::color::ColorStop], &'a Cpal<'a>, BrushRef<'a>);
+
+impl ColorStopsSource for ColorStopsConverter<'_> {
+    fn collect_stops(self, stops: &mut ColorStops) {
+        for item in self.0 {
+            let color = color_index(self.1, item.palette_index);
+            let color = match color {
+                Some(color) => color,
+                // If we should use the "application defined fallback color",
+                // then *try* and determine that from the existing brush
+                None => match self.2 {
+                    BrushRef::Solid(c) => c,
+                    // TODO: Report a warning? if either of these cases are reached
+                    // In theory, it's possible to have a gradient containing images and other gradients
+                    // but implementing that just for this case isn't worthwhile
+                    BrushRef::Gradient(grad) => grad
+                        .stops
+                        .first()
+                        .map(|it| it.color.to_alpha_color::<Srgb>())
+                        .unwrap_or(palette::css::TRANSPARENT),
+                    BrushRef::Image(_) => palette::css::BLACK,
+                },
+            };
+            let color = color.multiply_alpha(item.alpha);
+            stops.push(ColorStop {
+                color: DynamicColor::from_alpha_color(color),
+                offset: item.offset,
+            });
+        }
+    }
+}

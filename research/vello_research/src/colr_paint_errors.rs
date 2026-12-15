@@ -22,7 +22,7 @@ use skrifa::raw::types::Tag;
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 
 use crate::glyph_source::{GlyphSource, GlyphSources};
-use crate::scene::DrawColorGlyphs;
+use crate::scene::colr::DrawColorGlyphs;
 use crate::{Glyph, Scene};
 
 const NOTO: &[u8] = include_bytes!("../../../assets/noto_color_emoji/NotoColorEmoji-Subset.ttf");
