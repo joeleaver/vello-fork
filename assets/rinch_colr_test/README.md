@@ -44,3 +44,9 @@ steel (51, 128, 204), rose (153, 102, 102)):
   `soft_light`, `difference`, `exclusion`, `hsl_hue`, `hsl_saturation`,
   `hsl_color` and `hsl_luminosity`.
 - U+E12E `clip_unboxed`: `clip_fill` with no ClipBox: red over the box.
+- U+E12F `sweep_flat`: the box filled by a sweep about (500, 400) from 90
+  to 90 degrees, pad, red to blue: start and end coincide (rinch #3593).
+- U+E131 to U+E137: a blue source at alpha 0.6 over (400, 0)-(900, 800)
+  composited onto a red backdrop at alpha 0.8 over (100, 0)-(600, 800), in
+  `src`, `dest`, `src_atop`, `dest_atop`, `plus`, `dest_over` and `clear`
+  (rinch #3600).

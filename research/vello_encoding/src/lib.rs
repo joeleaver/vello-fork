@@ -32,6 +32,7 @@
 mod binning;
 mod clip;
 mod config;
+mod degenerate_sweep;
 mod draw;
 mod encoding;
 #[cfg(feature = "bump_estimate")]
