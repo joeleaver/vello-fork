@@ -24,9 +24,12 @@ use peniko::{ColorStop, Extend, InterpolationAlphaSpace};
 
 use crate::{DrawSweepGradient, Encoding};
 
-/// Start and end angles closer than this, in turns, coincide. Skia's
-/// threshold for a degenerate gradient.
-pub(crate) const DEGENERATE_THRESHOLD: f32 = 1.0 / (1 << 15) as f32;
+/// Start and end angles closer than this, in turns, coincide: Skia's
+/// threshold for a degenerate sweep, 1/32768 of a degree (`MakeSweep`
+/// compares the angles in degrees). Vello applied 1/32768 as turns, 360
+/// times wider, so angles up to about 0.011 degrees apart took this path
+/// where Skia, and rinch's software painter, draw them as a sweep.
+pub(crate) const DEGENERATE_THRESHOLD: f32 = 1.0 / (360 * (1 << 15)) as f32;
 
 impl Encoding {
     /// Encodes `gradient`, whose angles coincide, as the module docs say.
