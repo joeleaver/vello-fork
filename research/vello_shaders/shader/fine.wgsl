@@ -978,8 +978,9 @@ fn extend_mode_normalized(t: f32, mode: u32) -> f32 {
 // the other side of the hard stop reads the next sample on that side.
 fn ramp_texel(t: f32, row: u32, hard_stops: bool) -> vec4<f32> {
     let place = t * f32(GRADIENT_WIDTH - 1);
-    // Half up, as `make_ramp` assigns a hard stop to a sample.
-    let x = i32(floor(place + 0.5));
+    // Half up, as `make_ramp` assigns a hard stop to a sample; clamped, as
+    // `t` (0 to 1) may be NaN.
+    let x = clamp(i32(floor(place + 0.5)), 0, GRADIENT_WIDTH - 1);
     var texel_x = x;
     if hard_stops {
         let mark = textureLoad(gradients, vec2(x + GRADIENT_WIDTH, i32(row)), 0);

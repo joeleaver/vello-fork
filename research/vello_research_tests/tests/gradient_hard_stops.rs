@@ -188,3 +188,46 @@ fn a_hard_stop_inside_a_sweep_gradient() {
         t,
     );
 }
+
+/// Hard stops at 100.4 and 100.6 samples, red to green to blue, on a line
+/// of 16 pixels a sample: the half sample between samples 100 (red) and
+/// 101 (blue) lies between them. Each is too close to the other to mark, so
+/// the line changes from red to blue at that half sample, as before rinch
+/// #3613. Marking both drew blue from 100.4 and red again from 100.5 to
+/// 100.6: here every pixel's colour is red, green or blue, in that order
+/// along the line, never back.
+#[test]
+#[cfg_attr(skip_gpu_tests, ignore)]
+fn close_hard_stops_keep_their_colours_in_order() {
+    let length = 16.0 * LAST;
+    // Place 100.5 at the square's middle.
+    let x0 = f64::from(SIDE) / 2.0 - 100.5 * 16.0;
+    let (red, green, blue) = (palette::css::RED, palette::css::LIME, palette::css::BLUE);
+    #[expect(clippy::cast_possible_truncation, reason = "offsets in 0..1")]
+    let (a, b) = ((100.4 / LAST) as f32, (100.6 / LAST) as f32);
+    let gradient = Gradient::new_linear((x0, 0.0), (x0 + length, 0.0)).with_stops([
+        ColorStop::from((0.0, red)),
+        ColorStop::from((a, red)),
+        ColorStop::from((a, green)),
+        ColorStop::from((b, green)),
+        ColorStop::from((b, blue)),
+        ColorStop::from((1.0, blue)),
+    ]);
+    let pixels = render("hard_stops_close", gradient);
+    let band = |c: [u8; 4]| match c[..3] {
+        [255, 0, 0] => 0,
+        [0, 255, 0] => 1,
+        [0, 0, 255] => 2,
+        _ => panic!("hard_stops_close: {c:?} is none of the line's colours"),
+    };
+    let row: Vec<_> = (0..SIDE).map(|x| band(pixels[x as usize])).collect();
+    assert!(
+        row.is_sorted(),
+        "hard_stops_close: bands along the line {row:?}"
+    );
+    assert_eq!(
+        (row[0], row[SIDE as usize - 1]),
+        (0, 2),
+        "red at the start, blue at the end"
+    );
+}

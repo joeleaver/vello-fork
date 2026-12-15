@@ -157,10 +157,18 @@ fn place(offset: f32) -> f32 {
 /// and alpha says which side of the hard stop the sample's colour is,
 /// [`SPLIT_SAMPLE_AFTER`] or [`SPLIT_SAMPLE_BEFORE`]. A pixel on the other
 /// side reads the neighbouring sample on that side, the nearest sample of
-/// the colour it should have. A sample takes one hard stop: of hard stops
-/// less than a sample apart, the first is placed and the band between them
-/// is drawn as before. A hard stop exactly halfway between two samples needs
-/// no mark.
+/// the colour it should have. A hard stop exactly halfway between two
+/// samples needs no mark.
+///
+/// That neighbour has the colour just across the hard stop only if no other
+/// hard stop lies between them: with hard stops less than a sample apart,
+/// it can be the colour of the band past both, and a mark sending a pixel to
+/// it would draw the bands out of order. Such a hard stop is not marked, and
+/// changes colour at the half sample as before; so is the second of two
+/// hard stops a sample takes, which has one mark. A band narrower than a
+/// sample (1/511 of the line) between two hard stops may so be drawn
+/// narrower than it is, or not at all, as before rinch #3613, but always
+/// between the colours either side of it.
 fn make_ramp(
     stops: &[ColorStop],
     interpolation_alpha_space: InterpolationAlphaSpace,
@@ -191,13 +199,19 @@ fn make_ramp(
         };
         *texel = c.premultiply().to_rgba8().to_u32();
     }
+    // Each hard stop's place, once however many stops share its offset.
+    let mut places: Vec<f32> = stops
+        .windows(2)
+        .filter(|pair| pair[1].offset == pair[0].offset)
+        .map(|pair| place(pair[0].offset))
+        .collect();
+    places.dedup();
     let mut hard_stops = false;
     let last_sample = (N_SAMPLES - 1) as f32;
-    for pair in stops.windows(2) {
-        let p = place(pair[0].offset);
-        // Not a hard stop, or one no pixel reaches: the shader's places run
-        // from 0 to the last sample.
-        if pair[1].offset != pair[0].offset || !(0.0..=last_sample).contains(&p) {
+    for &p in &places {
+        // One no pixel reaches: the shader's places run from 0 to the last
+        // sample.
+        if !(0.0..=last_sample).contains(&p) {
             continue;
         }
         let x = (p + 0.5).floor();
@@ -207,15 +221,27 @@ fn make_ramp(
         if at == 0.0 || *texel != 0 {
             continue;
         }
+        // The same test as the colours' above: is the sample at or past the
+        // hard stop? A pixel on the other side reads the sample before, or
+        // after, which must not be past another hard stop.
+        let sample_after = p <= x;
+        let crossed = |q: f32| {
+            if sample_after {
+                x - 1.0 < q && q < p
+            } else {
+                p < q && q <= x + 1.0
+            }
+        };
+        if places.iter().any(|&q| crossed(q)) {
+            continue;
+        }
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             reason = "`at` is in 0..1, so this is in 0..2^24"
         )]
         let fraction = (f64::from(at) * f64::from(1_u32 << 24)).floor() as u32;
-        // The same test as the colours' above: is the sample at or past the
-        // hard stop?
-        let side = if p <= x {
+        let side = if sample_after {
             SPLIT_SAMPLE_AFTER
         } else {
             SPLIT_SAMPLE_BEFORE
@@ -360,22 +386,60 @@ mod tests {
         assert_eq!(ramp[256], texel(palette::css::BLUE));
     }
 
-    /// Of two hard stops in one sample's reach, the first is marked.
-    #[test]
-    fn a_sample_marks_one_hard_stop() {
+    /// The red, green, blue line with hard stops at `a` and `b`, in samples.
+    fn two_hard_stops(a: f32, b: f32) -> (Vec<u32>, bool) {
         let (red, green, blue) = (palette::css::RED, palette::css::LIME, palette::css::BLUE);
-        let (a, b) = (100.1 / 511.0, 100.3 / 511.0);
+        let (a, b) = (a / 511.0, b / 511.0);
         let stops = [
             stop(0.0, red),
             stop(a, red),
             stop(a, green),
             stop(b, green),
             stop(b, blue),
+            stop(1.0, blue),
         ];
-        let (ramp, hard_stops) = make_ramp(&stops, InterpolationAlphaSpace::Premultiplied);
+        make_ramp(&stops, InterpolationAlphaSpace::Premultiplied)
+    }
+
+    /// Hard stops at 100.4 and 100.6 samples, either side of the half
+    /// sample between 100 (red) and 101 (blue). Marked, each would send
+    /// pixels past the other: those from 100.4 to 100.5 to blue, and those
+    /// from 100.5 to 100.6 back to red. Neither is marked; the colour
+    /// changes from red to blue at 100.5, as before rinch #3613.
+    #[test]
+    fn a_mark_never_reads_past_another_hard_stop() {
+        let (ramp, hard_stops) = two_hard_stops(100.4, 100.6);
+        assert!(!hard_stops);
+        assert_eq!(ramp[100], texel(palette::css::RED));
+        assert_eq!(ramp[101], texel(palette::css::BLUE));
+    }
+
+    /// Two hard stops in sample 100's reach, at 100.1 and 100.3: the first
+    /// would send pixels past it to sample 101, past the second, and is not
+    /// marked; the second is, 0.8 of the way through.
+    #[test]
+    fn of_two_hard_stops_in_one_sample_the_one_beside_its_neighbour_is_marked() {
+        let (ramp, hard_stops) = two_hard_stops(100.1, 100.3);
         assert!(hard_stops);
         let (at, side) = split(&ramp, 100).unwrap();
         assert_eq!(side, SPLIT_SAMPLE_BEFORE);
-        assert!((at - 0.6).abs() < 1e-4, "{at}");
+        assert!((at - 0.8).abs() < 1e-4, "{at}");
+        assert_eq!(ramp[N_SAMPLES..].iter().filter(|&&t| t != 0).count(), 1);
+    }
+
+    /// Hard stops more than a sample apart are both marked.
+    #[test]
+    fn hard_stops_a_sample_apart_are_both_marked() {
+        let (ramp, hard_stops) = two_hard_stops(100.3, 101.7);
+        assert!(hard_stops);
+        assert_eq!(
+            split(&ramp, 100).map(|(_, side)| side),
+            Some(SPLIT_SAMPLE_BEFORE)
+        );
+        assert_eq!(
+            split(&ramp, 102).map(|(_, side)| side),
+            Some(SPLIT_SAMPLE_AFTER)
+        );
+        assert_eq!(ramp[101], texel(palette::css::LIME));
     }
 }
