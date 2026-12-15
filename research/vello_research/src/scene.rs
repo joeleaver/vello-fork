@@ -130,7 +130,7 @@ impl Scene {
     ///
     /// This issue only occurs if there are no intermediate opaque layers, so can be worked around
     /// by drawing something opaque (or having an opaque `base_color`), then putting a layer around your entire scene
-    /// with a [`Compose::SrcOver`].
+    /// with a [`Compose::SrcOver`](peniko::Compose::SrcOver).
     pub fn push_luminance_mask_layer<'a>(
         &mut self,
         clip_style: impl Into<StyleRef<'a>>,

@@ -13,7 +13,6 @@ workspace = true
 
 [dependencies]
 vello = { workspace = true }
-skrifa = { workspace = true, features = ["std"] }
 anyhow = { workspace = true }
 
 pollster = { workspace = true }
@@ -24,3 +23,6 @@ image = { workspace = true, features = ["png"] }
 
 scenes = { workspace = true }
 oxipng = { workspace = true, features = ["freestanding", "parallel"] }
+
+[dev-dependencies]
+skrifa = { workspace = true, features = ["std"] }

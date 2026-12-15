@@ -155,7 +155,7 @@ impl<'a> DrawGlyphs<'a> {
     /// `style` is ignored for these fonts.
     ///
     /// For these glyphs, the given [brush](Self::brush) is used as the "foreground color", and should
-    /// be [`Solid`](Brush::Solid) for maximum compatibility.
+    /// be [`Solid`](peniko::Brush::Solid) for maximum compatibility.
     pub fn draw(mut self, style: impl Into<StyleRef<'a>>, glyphs: impl Iterator<Item = Glyph>) {
         let font_index = self.run.font.index;
         let font = skrifa::FontRef::from_index(self.run.font.data.as_ref(), font_index).unwrap();
