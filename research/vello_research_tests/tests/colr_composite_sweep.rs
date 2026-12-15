@@ -20,69 +20,9 @@
 //! (100, 0)-(900, 800) lands at x 10..90, y 20..100 with the baseline at
 //! y = 100: its centre, the sweep's, is (50, 60).
 
-use std::sync::Arc;
+mod colr_support;
 
-use skrifa::{FontRef, MetadataProvider};
-use vello::peniko::{Blob, Fill, FontData, color::palette};
-use vello::{Glyph, Scene};
-use vello_research_tests::{TestParams, render_then_debug_sync};
-
-const FACE: &[u8] = include_bytes!("../../../assets/rinch_colr_test/RinchColrTest.ttf");
-
-const SIZE: u32 = 110;
-
-/// `ch` of the fixture face drawn at 100px, origin (0, 100), over white, on
-/// the GPU or through the CPU shaders; RGBA rows `SIZE` wide.
-fn render(name: &str, ch: char, use_cpu: bool) -> Vec<[u8; 4]> {
-    render_at(name, ch, 0.0, SIZE, use_cpu)
-}
-
-/// `ch` drawn at 100px with its origin at (`x`, 100), into an image `width`
-/// wide and `SIZE` high.
-fn render_at(name: &str, ch: char, x: f32, width: u32, use_cpu: bool) -> Vec<[u8; 4]> {
-    let glyph = FontRef::new(FACE)
-        .unwrap()
-        .charmap()
-        .map(ch)
-        .unwrap_or_else(|| panic!("the fixture face maps U+{:04X}", u32::from(ch)));
-    let data = FontData::new(Blob::new(Arc::new(FACE)), 0);
-    let mut scene = Scene::new();
-    scene
-        .draw_glyphs(&data)
-        .font_size(100.0)
-        .brush(palette::css::BLACK)
-        .draw(
-            Fill::NonZero,
-            [Glyph {
-                id: glyph.to_u32(),
-                x,
-                y: 100.0,
-            }]
-            .into_iter(),
-        );
-    let mut params = TestParams::new(name, width, SIZE);
-    params.base_color = Some(palette::css::WHITE);
-    params.use_cpu = use_cpu;
-    let image = render_then_debug_sync(&scene, &params).unwrap();
-    image.data.data().as_chunks::<4>().0.to_vec()
-}
-
-/// Each `(x, y, rgb)` pixel of `ch`, on the GPU and the CPU shaders, within
-/// `tolerance` levels a channel.
-fn assert_pixels(name: &str, ch: char, expected: &[(usize, usize, [u8; 3])], tolerance: u8) {
-    for use_cpu in [false, true] {
-        let pixels = render(name, ch, use_cpu);
-        let path = if use_cpu { "CPU shaders" } else { "GPU" };
-        for &(x, y, rgb) in expected {
-            let got = pixels[y * SIZE as usize + x];
-            let off = (0..3).map(|c| got[c].abs_diff(rgb[c])).max().unwrap();
-            assert!(
-                off <= tolerance,
-                "{name} ({path}): pixel ({x}, {y}) is {got:?}, Chrome draws {rgb:?}"
-            );
-        }
-    }
-}
+use colr_support::{Placement, assert_pixels, render};
 
 /// The box's middle row and column, clear of its edges and of the sweep's
 /// seam at 0 degrees (the centre's row, right of it).
@@ -140,7 +80,12 @@ fn colr_sweep_turns_counter_clockwise() {
 fn colr_fill_under_a_clip_box_follows_the_glyph() {
     const WIDTH: u32 = 1100;
     for use_cpu in [false, true] {
-        let pixels = render_at("colr_clip_fill", '\u{E119}', 1000.0, WIDTH, use_cpu);
+        let pixels = render(
+            "colr_clip_fill",
+            '\u{E119}',
+            Placement::at(1000.0, WIDTH),
+            use_cpu,
+        );
         let path = if use_cpu { "CPU shaders" } else { "GPU" };
         for (x, y) in [(1050, 60), (1015, 25), (1085, 95)] {
             let got = pixels[y * WIDTH as usize + x];
