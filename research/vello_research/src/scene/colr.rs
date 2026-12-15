@@ -356,11 +356,13 @@ fn conv_brush(
             extend,
         } => ColrBrush {
             // COLR measures a sweep's angles counter-clockwise in its y-up
-            // space; Vello's sweep turns the other way in the space it is
-            // given (from +x towards -y there, on screen counter-clockwise
-            // in y-down), so in font units it came out mirrored about the
-            // centre's horizontal (rinch #3153). The gradient is defined in
-            // font units mirrored in y, and its transform mirrors it back.
+            // space, and skrifa hands them over turned clockwise (it reverses
+            // angles and stops for Skia's shader, which draws in the y-down
+            // space a glyph's y flip gives). Vello's sweep turns from +x
+            // towards +y of the space it is given, counter-clockwise in font
+            // units, so drawn there it came out mirrored about the centre's
+            // horizontal (rinch #3153). The gradient is defined in font units
+            // mirrored in y, and its transform mirrors it back.
             brush: Brush::Gradient(
                 Gradient::new_sweep(
                     Point::new(c0.x.into(), -f64::from(c0.y)),
