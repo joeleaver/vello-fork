@@ -32,10 +32,13 @@ steel (51, 128, 204), rose (153, 102, 102)):
 - U+E11C `sweep_start`: 90 to 270 degrees, pad.
 - U+E11D `sweep_repeat`: 0 to 90 degrees, `repeat`. U+E11E
   `sweep_reflect`: the same, `reflect`.
+- U+E130 `clip_inner`: as `clip_fill`, but its ClipBox (300, 200)-(800, 500)
+  lies inside the box and off its centre: red over the ClipBox only.
 - U+E11F `clip_nested`: no ClipBox; a `PaintScaleAroundCenter` by 0.5 about
-  the centre of a `PaintColrGlyph` of `clip_fill`, whose ClipBox is pushed
-  under the scale: red over (300, 200)-(700, 600). U+E12D
-  `clip_nested_boxed`: the same under a ClipBox over the box.
+  the centre of a `PaintColrGlyph` of `clip_inner`, whose ClipBox is pushed
+  under the scale: red over (400, 300)-(650, 450). U+E12D
+  `clip_nested_boxed`: the same under a ClipBox over (100, 0)-(500, 800),
+  which crosses the inner one: red over (400, 300)-(500, 450).
 - U+E120 to U+E12C: a steel box source over a rose box backdrop, in
   `overlay`, `darken`, `lighten`, `color_dodge`, `color_burn`, `hard_light`,
   `soft_light`, `difference`, `exclusion`, `hsl_hue`, `hsl_saturation`,
