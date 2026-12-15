@@ -16,3 +16,6 @@ draws (palette 0: red, blue, green, grey 128):
   (500, 400), 0 to 360 degrees counter-clockwise, red to blue, pad.
 - U+E10D `multiply`: red box backdrop, grey box source, `multiply`.
 - U+E10E `screen`: the same, `screen`.
+- U+E119 `clip_fill`: a ClipBox over the box, and the box clipping a
+  `src_over` composite of a red source over a blue backdrop, each a solid
+  filling the clip (skrifa sends them as bare `fill`s): red.

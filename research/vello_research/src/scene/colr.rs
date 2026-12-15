@@ -22,7 +22,8 @@ use skrifa::{
 use vello_encoding::Transform;
 
 const BOUND: f64 = 100_000.;
-// Hack: If we don't have a clip box, we guess a rectangle we hope is big enough
+// Hack: If we don't have a clip box, we guess a rectangle (in device space)
+// we hope is big enough
 const DEFAULT_CLIP_RECT: Rect = Rect::new(-BOUND, -BOUND, BOUND, BOUND);
 
 /// An adapter from [`Scene`] to [`ColorPainter`].
@@ -31,6 +32,13 @@ pub(crate) struct DrawColorGlyphs<'a> {
     transform_stack: Vec<Transform>,
     cpal: &'a Cpal<'a>,
     outlines: &'a OutlineGlyphCollection<'a>,
+    /// The area a `fill` covers and a blend layer bounds, in device space:
+    /// the bounding box of the outermost clip box under the transform it was
+    /// pushed with, else [`DEFAULT_CLIP_RECT`]. The clip layers pushed
+    /// around a fill do the clipping; this only has to cover them. It was
+    /// kept in font units and filled untransformed (rinch #3153), so a fill
+    /// under a clip box landed on the rectangle's font-unit numbers in
+    /// device pixels, and away from the origin missed the glyph.
     clip_box: Rect,
     clip_depth: u32,
     /// The clip and blend layers pushed and not yet popped.
@@ -125,7 +133,10 @@ impl ColorPainter for DrawColorGlyphs<'_> {
             clip_box.y_max.into(),
         );
         if self.clip_depth == 0 {
-            self.clip_box = clip_box;
+            self.clip_box = self
+                .last_transform()
+                .to_kurbo()
+                .transform_rect_bbox(clip_box);
         }
         self.clip_depth += 1;
         self.open_layers += 1;
@@ -156,13 +167,8 @@ impl ColorPainter for DrawColorGlyphs<'_> {
     fn push_layer(&mut self, composite: CompositeMode) {
         let blend = blend_mode(composite);
         self.open_layers += 1;
-        self.scene.push_layer(
-            Fill::NonZero,
-            blend,
-            1.0,
-            self.last_transform().to_kurbo(),
-            &self.clip_box,
-        );
+        self.scene
+            .push_layer(Fill::NonZero, blend, 1.0, Affine::IDENTITY, &self.clip_box);
     }
 
     fn pop_layer(&mut self) {

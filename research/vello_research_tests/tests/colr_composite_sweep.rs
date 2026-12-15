@@ -1,13 +1,15 @@
 // Copyright 2026 the Vello Authors
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
-//! COLR composite modes and sweep gradients, against Chrome's pixels
-//! (rinch #3153).
+//! COLR composite modes, sweep gradients and fills under a clip box, against
+//! Chrome's pixels (rinch #3153).
 //!
 //! `DrawColorGlyphs` drew every W3C blend mode of a `PaintComposite`
-//! (`multiply`, `screen` and the rest) as plain source-over, and drew sweep
-//! gradients mirrored about their centre's horizontal: clockwise in the font's
-//! y-up space, where COLR measures them counter-clockwise. These draw glyphs
+//! (`multiply`, `screen` and the rest) as plain source-over; drew sweep
+//! gradients mirrored about their centre's horizontal, clockwise in the
+//! font's y-up space, where COLR measures them counter-clockwise; and filled
+//! a bare `fill` over the clip box's font-unit rectangle untransformed, so
+//! away from the origin it missed the glyph. These draw glyphs
 //! of rinch's COLR fixture face (`assets/rinch_colr_test`) at 100px over
 //! white, on the GPU and through the CPU shaders, and check pixels that
 //! Chrome 159 draws for the same glyphs at the same size: the values below
@@ -29,9 +31,15 @@ const FACE: &[u8] = include_bytes!("../../../assets/rinch_colr_test/RinchColrTes
 
 const SIZE: u32 = 110;
 
-/// `ch` of the fixture face drawn at 100px, baseline at y = 100, over white,
-/// on the GPU or through the CPU shaders; RGBA rows `SIZE` wide.
+/// `ch` of the fixture face drawn at 100px, origin (0, 100), over white, on
+/// the GPU or through the CPU shaders; RGBA rows `SIZE` wide.
 fn render(name: &str, ch: char, use_cpu: bool) -> Vec<[u8; 4]> {
+    render_at(name, ch, 0.0, SIZE, use_cpu)
+}
+
+/// `ch` drawn at 100px with its origin at (`x`, 100), into an image `width`
+/// wide and `SIZE` high.
+fn render_at(name: &str, ch: char, x: f32, width: u32, use_cpu: bool) -> Vec<[u8; 4]> {
     let glyph = FontRef::new(FACE)
         .unwrap()
         .charmap()
@@ -47,12 +55,12 @@ fn render(name: &str, ch: char, use_cpu: bool) -> Vec<[u8; 4]> {
             Fill::NonZero,
             [Glyph {
                 id: glyph.to_u32(),
-                x: 0.0,
+                x,
                 y: 100.0,
             }]
             .into_iter(),
         );
-    let mut params = TestParams::new(name, SIZE, SIZE);
+    let mut params = TestParams::new(name, width, SIZE);
     params.base_color = Some(palette::css::WHITE);
     params.use_cpu = use_cpu;
     let image = render_then_debug_sync(&scene, &params).unwrap();
@@ -119,4 +127,34 @@ fn colr_sweep_turns_counter_clockwise() {
         ],
         2,
     );
+}
+
+/// A bare `fill` (skrifa's call for a solid inside a composite under a clip
+/// glyph) covers the clip wherever the glyph is drawn. `clip_fill` is a red
+/// source over a blue backdrop, both filling `box`, under a clip box over
+/// `box`. Drawn with its origin at x = 1000, the box is x 1010..1090. The
+/// untransformed font-unit rectangle, x 100..900 in device pixels, missed it,
+/// and the glyph drew blank.
+#[test]
+#[cfg_attr(skip_gpu_tests, ignore)]
+fn colr_fill_under_a_clip_box_follows_the_glyph() {
+    const WIDTH: u32 = 1100;
+    for use_cpu in [false, true] {
+        let pixels = render_at("colr_clip_fill", '\u{E119}', 1000.0, WIDTH, use_cpu);
+        let path = if use_cpu { "CPU shaders" } else { "GPU" };
+        for (x, y) in [(1050, 60), (1015, 25), (1085, 95)] {
+            let got = pixels[y * WIDTH as usize + x];
+            assert_eq!(
+                got,
+                [255, 0, 0, 255],
+                "clip_fill ({path}): pixel ({x}, {y}) is {got:?}, Chrome draws red"
+            );
+        }
+        let outside = pixels[60 * WIDTH as usize + 1005];
+        assert_eq!(
+            outside,
+            [255, 255, 255, 255],
+            "{path}: left of the box, white"
+        );
+    }
 }
