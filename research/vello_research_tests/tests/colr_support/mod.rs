@@ -22,30 +22,31 @@ use vello::peniko::{Blob, Fill, FontData, color::palette};
 use vello::{Glyph, Scene};
 use vello_research_tests::{TestParams, render_then_debug_sync};
 
-pub const FACE: &[u8] = include_bytes!("../../../../assets/rinch_colr_test/RinchColrTest.ttf");
+pub(crate) const FACE: &[u8] =
+    include_bytes!("../../../../assets/rinch_colr_test/RinchColrTest.ttf");
 
 /// The height of every image, and the width of one glyph's.
-pub const SIZE: u32 = 110;
+pub(crate) const SIZE: u32 = 110;
 
 /// How a glyph is drawn: its origin's x, the transform the run is drawn
 /// under, and the image's width.
 #[derive(Clone, Copy)]
-pub struct Placement {
-    pub x: f32,
-    pub transform: Affine,
-    pub width: u32,
+pub(crate) struct Placement {
+    pub(crate) x: f32,
+    pub(crate) transform: Affine,
+    pub(crate) width: u32,
 }
 
 impl Placement {
     /// The origin at (0, 100), untransformed, in a `SIZE`-wide image.
-    pub const AT_ORIGIN: Self = Self {
+    pub(crate) const AT_ORIGIN: Self = Self {
         x: 0.0,
         transform: Affine::IDENTITY,
         width: SIZE,
     };
 
     /// The origin at (`x`, 100), untransformed, in an image `width` wide.
-    pub fn at(x: f32, width: u32) -> Self {
+    pub(crate) fn at(x: f32, width: u32) -> Self {
         Self {
             x,
             transform: Affine::IDENTITY,
@@ -54,7 +55,7 @@ impl Placement {
     }
 
     /// At the origin, under `transform`.
-    pub fn transformed(transform: Affine) -> Self {
+    pub(crate) fn transformed(transform: Affine) -> Self {
         Self {
             transform,
             ..Self::AT_ORIGIN
@@ -64,7 +65,7 @@ impl Placement {
 
 /// `ch` of the fixture face drawn as `place` says, on the GPU or through
 /// the CPU shaders; RGBA rows `place.width` wide.
-pub fn render(name: &str, ch: char, place: Placement, use_cpu: bool) -> Vec<[u8; 4]> {
+pub(crate) fn render(name: &str, ch: char, place: Placement, use_cpu: bool) -> Vec<[u8; 4]> {
     let glyph = FontRef::new(FACE)
         .unwrap()
         .charmap()
@@ -95,7 +96,7 @@ pub fn render(name: &str, ch: char, place: Placement, use_cpu: bool) -> Vec<[u8;
 
 /// Each `(x, y, rgb)` pixel of `ch` drawn as `place` says, on the GPU and
 /// the CPU shaders, within `tolerance` levels a channel of Chrome's.
-pub fn assert_pixels_placed(
+pub(crate) fn assert_pixels_placed(
     name: &str,
     ch: char,
     place: Placement,
@@ -117,6 +118,11 @@ pub fn assert_pixels_placed(
 }
 
 /// [`assert_pixels_placed`] with the origin at (0, 100), untransformed.
-pub fn assert_pixels(name: &str, ch: char, expected: &[(usize, usize, [u8; 3])], tolerance: u8) {
+pub(crate) fn assert_pixels(
+    name: &str,
+    ch: char,
+    expected: &[(usize, usize, [u8; 3])],
+    tolerance: u8,
+) {
     assert_pixels_placed(name, ch, Placement::AT_ORIGIN, expected, tolerance);
 }

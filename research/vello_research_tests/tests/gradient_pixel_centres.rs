@@ -70,6 +70,10 @@ fn assert_centres(name: &str, gradient: Gradient, t: impl Fn(f64, f64) -> Option
                     continue;
                 };
                 let t = t.clamp(0.0, 1.0);
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "t is clamped to 0..=1, so each channel is in 0..=255"
+                )]
                 let want = [255.0 * (1.0 - t), 0.0, 255.0 * t].map(|c: f64| c.round() as u8);
                 let got = pixels[(y * SIDE + x) as usize];
                 let off = (0..3).map(|c| got[c].abs_diff(want[c])).max().unwrap();
