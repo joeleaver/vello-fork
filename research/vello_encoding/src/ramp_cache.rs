@@ -127,7 +127,14 @@ fn make_ramp(
     let mut j = 0;
     (0..N_SAMPLES).map(move |i| {
         let u = (i as f32) / (N_SAMPLES - 1) as f32;
-        while u > this_u {
+        // The last sample is the colour at the end of the line and past it,
+        // where `pad` reads: the colour of the last stop, as in Skia and
+        // CSS, also where several stops end the line together (a hard stop
+        // at 1, which the degenerate sweep in `encoding.rs` draws with). So
+        // there it moves on through every stop at its offset, not only past
+        // the stops before it.
+        let last_sample = i == N_SAMPLES - 1;
+        while u > this_u || (last_sample && stops.get(j + 1).is_some_and(|s| s.offset <= u)) {
             last_u = this_u;
             last_c = this_c;
             if let Some(s) = stops.get(j + 1) {
@@ -152,4 +159,60 @@ fn make_ramp(
         };
         c.premultiply().to_rgba8().to_u32()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{N_SAMPLES, make_ramp};
+    use peniko::color::{AlphaColor, DynamicColor, Srgb, palette};
+    use peniko::{ColorStop, InterpolationAlphaSpace};
+
+    fn stop(offset: f32, color: AlphaColor<Srgb>) -> ColorStop {
+        ColorStop {
+            offset,
+            color: DynamicColor::from_alpha_color(color),
+        }
+    }
+
+    fn texel(color: AlphaColor<Srgb>) -> u32 {
+        color.premultiply().to_rgba8().to_u32()
+    }
+
+    /// Stops that end the line together, a hard stop at 1: the last
+    /// sample, which `pad` reads at the end of the line and past it, is the
+    /// last stop's colour, and the one before it still the stop before. It
+    /// was the first of the stops at 1 (red), so a padded line ending in a
+    /// hard stop never drew its last colour.
+    #[test]
+    fn a_hard_stop_at_the_end_pads_with_the_last_colour() {
+        let (red, blue) = (palette::css::RED, palette::css::BLUE);
+        for space in [
+            InterpolationAlphaSpace::Premultiplied,
+            InterpolationAlphaSpace::Unpremultiplied,
+        ] {
+            let stops = [stop(0.0, red), stop(1.0, red), stop(1.0, blue)];
+            let ramp: Vec<u32> = make_ramp(&stops, space).collect();
+            assert_eq!(ramp.len(), N_SAMPLES);
+            assert_eq!(
+                ramp[N_SAMPLES - 1],
+                texel(blue),
+                "{space:?}: the last sample"
+            );
+            assert_eq!(ramp[N_SAMPLES - 2], texel(red), "{space:?}: the one before");
+            assert_eq!(ramp[0], texel(red), "{space:?}: the first");
+        }
+    }
+
+    /// A line whose last stop is alone at 1 ends on that stop's colour, as
+    /// before; and one whose last stop is short of 1 pads with it.
+    #[test]
+    fn a_single_last_stop_still_ends_the_line() {
+        let (red, blue) = (palette::css::RED, palette::css::BLUE);
+        let space = InterpolationAlphaSpace::Premultiplied;
+        let ramp: Vec<u32> = make_ramp(&[stop(0.0, red), stop(1.0, blue)], space).collect();
+        assert_eq!(ramp[N_SAMPLES - 1], texel(blue));
+        let ramp: Vec<u32> = make_ramp(&[stop(0.0, red), stop(0.5, blue)], space).collect();
+        assert_eq!(ramp[N_SAMPLES - 1], texel(blue));
+        assert_eq!(ramp[N_SAMPLES / 2 + 1], texel(blue));
+    }
 }

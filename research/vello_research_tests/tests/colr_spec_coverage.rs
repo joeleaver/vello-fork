@@ -17,7 +17,13 @@
 //!   box decides what is drawn), drawn far from the origin, rotated and
 //!   scaled, and reached through `PaintColrGlyph` under a transform (with
 //!   and without a crossing clip box of the outer glyph's own); and a
-//!   composite glyph with no clip box at all.
+//!   composite glyph with no clip box at all;
+//! - a **sweep whose start and end angles coincide** (rinch #3593), which
+//!   Vello drew as nothing;
+//! - the **Porter-Duff composites** rinch's ink model vouches for, which had
+//!   no fixture glyph: `src`, `dest`, `src_atop`, `dest_atop`, `plus`,
+//!   `dest_over` and `clear`, over a partly overlapping backdrop (rinch
+//!   #3600).
 //!
 //! The glyphs are listed in the fixture's `README.md`. Each is drawn on the
 //! GPU and through the CPU shaders (`colr_support`), and every pixel checked
@@ -292,4 +298,58 @@ fn colr_glyph_drawn_rotated_and_scaled() {
         &sweep,
         SWEEP_TOLERANCE,
     );
+}
+
+/// `sweep_flat`: 90 to 90 degrees, `pad`, start and end coinciding. Chrome
+/// (Skia's `MakeSweep`) draws the first colour from 0 up to the angle and
+/// the last from it on: red over the top-right quarter, blue elsewhere.
+/// Vello drew nothing, white, until it encoded the sweep as Skia does
+/// (rinch #3593). The points stay clear of the two seams, which run right
+/// of the centre and straight up from it.
+#[test]
+#[cfg_attr(skip_gpu_tests, ignore)]
+fn colr_sweep_with_coinciding_angles() {
+    const BLUE: [u8; 3] = [0, 0, 255];
+    let chrome = [
+        (70, 40, RED),
+        (55, 55, RED),
+        (80, 50, RED),
+        (60, 30, RED),
+        (30, 40, BLUE),
+        (70, 80, BLUE),
+        (30, 80, BLUE),
+        (45, 65, BLUE),
+        (50, 95, BLUE),
+        (15, 60, BLUE),
+    ];
+    assert_pixels("colr_sweep_flat", '\u{E12F}', &chrome, 0);
+}
+
+/// The Porter-Duff composites rinch's ink model vouches for (rinch #3565,
+/// #3600): a blue source at alpha 0.6 over the box's right part (x 40..90)
+/// composited onto a red backdrop at alpha 0.8 over its left part
+/// (x 10..60), so the backdrop alone (x 10..40), the two together (40..60)
+/// and the source alone (60..90) each show, over white. Chrome's pixels at
+/// x 25, 50 and 75, each at three heights.
+#[test]
+#[cfg_attr(skip_gpu_tests, ignore)]
+fn colr_porter_duff_composites() {
+    const SOURCE: [u8; 3] = [102, 102, 255];
+    const BACKDROP: [u8; 3] = [255, 51, 51];
+    let modes: [(&str, char, [[u8; 3]; 3]); 7] = [
+        ("src", '\u{E131}', [WHITE, SOURCE, SOURCE]),
+        ("dest", '\u{E132}', [BACKDROP, BACKDROP, WHITE]),
+        ("src_atop", '\u{E133}', [BACKDROP, [133, 51, 173], WHITE]),
+        ("dest_atop", '\u{E134}', [WHITE, [224, 102, 133], SOURCE]),
+        ("plus", '\u{E135}', [BACKDROP, [204, 0, 153], SOURCE]),
+        ("dest_over", '\u{E136}', [BACKDROP, [224, 20, 51], SOURCE]),
+        ("clear", '\u{E137}', [WHITE, WHITE, WHITE]),
+    ];
+    for (mode, ch, [left, middle, right]) in modes {
+        let at: Vec<_> = [30, 60, 90]
+            .into_iter()
+            .flat_map(|y| [(25, y, left), (50, y, middle), (75, y, right)])
+            .collect();
+        assert_pixels(&format!("colr_pd_{mode}"), ch, &at, 1);
+    }
 }

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 
 use crate::DrawBeginClip;
+use crate::degenerate_sweep::DEGENERATE_THRESHOLD;
 use crate::draw::{IMAGE_MASK_ALPHA, IMAGE_MASK_LCD, IMAGE_MASK_NONE, IMAGE_MASK_SHIFT};
 
 use super::{
@@ -419,9 +420,16 @@ impl Encoding {
         extend: Extend,
         interpolation_alpha_space: InterpolationAlphaSpace,
     ) {
-        const SKIA_DEGENERATE_THRESHOLD: f32 = 1.0 / (1 << 15) as f32;
-        if (gradient.t0 - gradient.t1).abs() < SKIA_DEGENERATE_THRESHOLD {
-            self.encode_color(palette::css::TRANSPARENT);
+        // Start and end angles that coincide are drawn as Skia draws them,
+        // not as nothing (a fork change, rinch #3593).
+        if (gradient.t0 - gradient.t1).abs() < DEGENERATE_THRESHOLD {
+            self.encode_degenerate_sweep(
+                gradient,
+                color_stops,
+                alpha,
+                extend,
+                interpolation_alpha_space,
+            );
             return;
         }
         match self.add_ramp(color_stops, alpha, extend, interpolation_alpha_space) {
