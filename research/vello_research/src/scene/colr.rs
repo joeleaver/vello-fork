@@ -6,13 +6,14 @@
 
 use super::Scene;
 use peniko::{
-    Brush, BrushRef, ColorStop, ColorStops, ColorStopsSource, Compose, Extend, Fill, Gradient,
+    BlendMode, Brush, BrushRef, ColorStop, ColorStops, ColorStopsSource, Compose, Extend, Fill,
+    Gradient, Mix,
     color::{AlphaColor, DynamicColor, Srgb, palette},
     kurbo::{Affine, BezPath, Point, Rect},
 };
 use skrifa::{
     GlyphId, OutlineGlyphCollection,
-    color::ColorPainter,
+    color::{ColorPainter, CompositeMode},
     instance::LocationRef,
     outline::{DrawSettings, OutlinePen},
     prelude::Size,
@@ -146,30 +147,14 @@ impl ColorPainter for DrawColorGlyphs<'_> {
         self.scene.fill(
             Fill::NonZero,
             Affine::IDENTITY,
-            &brush,
-            Some(self.last_transform().to_kurbo()),
+            &brush.brush,
+            Some(self.last_transform().to_kurbo() * brush.transform),
             &self.clip_box,
         );
     }
 
-    fn push_layer(&mut self, composite: skrifa::color::CompositeMode) {
-        let blend = match composite {
-            skrifa::color::CompositeMode::Clear => Compose::Clear,
-            skrifa::color::CompositeMode::Src => Compose::Copy,
-            skrifa::color::CompositeMode::Dest => Compose::Dest,
-            skrifa::color::CompositeMode::SrcOver => Compose::SrcOver,
-            skrifa::color::CompositeMode::DestOver => Compose::DestOver,
-            skrifa::color::CompositeMode::SrcIn => Compose::SrcIn,
-            skrifa::color::CompositeMode::DestIn => Compose::DestIn,
-            skrifa::color::CompositeMode::SrcOut => Compose::SrcOut,
-            skrifa::color::CompositeMode::DestOut => Compose::DestOut,
-            skrifa::color::CompositeMode::SrcAtop => Compose::SrcAtop,
-            skrifa::color::CompositeMode::DestAtop => Compose::DestAtop,
-            skrifa::color::CompositeMode::Xor => Compose::Xor,
-            skrifa::color::CompositeMode::Plus => Compose::Plus,
-            // TODO:
-            _ => Compose::SrcOver,
-        };
+    fn push_layer(&mut self, composite: CompositeMode) {
+        let blend = blend_mode(composite);
         self.open_layers += 1;
         self.scene.push_layer(
             Fill::NonZero,
@@ -204,13 +189,16 @@ impl ColorPainter for DrawColorGlyphs<'_> {
         };
 
         let transform = self.last_transform();
+        let brush = conv_brush(brush, self.cpal, self.foreground_brush);
+        let brush_transform = brush_transform
+            .map(|it| conv_skrifa_transform(it).to_kurbo())
+            .unwrap_or(Affine::IDENTITY)
+            * brush.transform;
         self.scene.fill(
             Fill::NonZero,
             transform.to_kurbo(),
-            &conv_brush(brush, self.cpal, self.foreground_brush),
-            brush_transform
-                .map(conv_skrifa_transform)
-                .map(|it| it.to_kurbo()),
+            &brush.brush,
+            Some(brush_transform),
             &path.0,
         );
     }
@@ -263,18 +251,78 @@ fn conv_skrifa_transform(transform: skrifa::color::Transform) -> Transform {
     }
 }
 
+/// The Vello blend mode of a COLR composite mode. The Porter-Duff operators
+/// are Vello's [`Compose`] modes and the W3C separable and non-separable
+/// blends its [`Mix`] modes (composited source-over, as the COLR spec
+/// defines them), one for one. Until rinch #3153 every blend fell through to
+/// plain source-over, so `multiply` or `screen` drew the source over the
+/// backdrop. A mode this skrifa does not know is source-over, as the
+/// software painter reads it.
+fn blend_mode(composite: CompositeMode) -> BlendMode {
+    let compose = |compose| BlendMode::new(Mix::Normal, compose);
+    let mix = |mix| BlendMode::new(mix, Compose::SrcOver);
+    match composite {
+        CompositeMode::Clear => compose(Compose::Clear),
+        CompositeMode::Src => compose(Compose::Copy),
+        CompositeMode::Dest => compose(Compose::Dest),
+        CompositeMode::SrcOver => compose(Compose::SrcOver),
+        CompositeMode::DestOver => compose(Compose::DestOver),
+        CompositeMode::SrcIn => compose(Compose::SrcIn),
+        CompositeMode::DestIn => compose(Compose::DestIn),
+        CompositeMode::SrcOut => compose(Compose::SrcOut),
+        CompositeMode::DestOut => compose(Compose::DestOut),
+        CompositeMode::SrcAtop => compose(Compose::SrcAtop),
+        CompositeMode::DestAtop => compose(Compose::DestAtop),
+        CompositeMode::Xor => compose(Compose::Xor),
+        CompositeMode::Plus => compose(Compose::Plus),
+        CompositeMode::Screen => mix(Mix::Screen),
+        CompositeMode::Overlay => mix(Mix::Overlay),
+        CompositeMode::Darken => mix(Mix::Darken),
+        CompositeMode::Lighten => mix(Mix::Lighten),
+        CompositeMode::ColorDodge => mix(Mix::ColorDodge),
+        CompositeMode::ColorBurn => mix(Mix::ColorBurn),
+        CompositeMode::HardLight => mix(Mix::HardLight),
+        CompositeMode::SoftLight => mix(Mix::SoftLight),
+        CompositeMode::Difference => mix(Mix::Difference),
+        CompositeMode::Exclusion => mix(Mix::Exclusion),
+        CompositeMode::Multiply => mix(Mix::Multiply),
+        CompositeMode::HslHue => mix(Mix::Hue),
+        CompositeMode::HslSaturation => mix(Mix::Saturation),
+        CompositeMode::HslColor => mix(Mix::Color),
+        CompositeMode::HslLuminosity => mix(Mix::Luminosity),
+        CompositeMode::Unknown => compose(Compose::SrcOver),
+    }
+}
+
+/// A COLR brush as Vello draws it: the brush, and the transform from the
+/// space it is defined in to the paint's (font units, y up).
+struct ColrBrush {
+    brush: Brush,
+    transform: Affine,
+}
+
+impl From<Brush> for ColrBrush {
+    fn from(brush: Brush) -> Self {
+        Self {
+            brush,
+            transform: Affine::IDENTITY,
+        }
+    }
+}
+
 fn conv_brush(
     brush: skrifa::color::Brush<'_>,
     cpal: &Cpal<'_>,
     foreground_brush: BrushRef<'_>,
-) -> Brush {
+) -> ColrBrush {
     match brush {
         skrifa::color::Brush::Solid {
             palette_index,
             alpha,
         } => color_index(cpal, palette_index)
             .map(|it| Brush::Solid(it.multiply_alpha(alpha)))
-            .unwrap_or(foreground_brush.to_owned().multiply_alpha(alpha)),
+            .unwrap_or(foreground_brush.to_owned().multiply_alpha(alpha))
+            .into(),
 
         skrifa::color::Brush::LinearGradient {
             p0,
@@ -285,7 +333,8 @@ fn conv_brush(
             Gradient::new_linear(conv_point(p0), conv_point(p1))
                 .with_extend(conv_extend(extend))
                 .with_stops(ColorStopsConverter(color_stops, cpal, foreground_brush)),
-        ),
+        )
+        .into(),
         skrifa::color::Brush::RadialGradient {
             c0,
             r0,
@@ -297,24 +346,36 @@ fn conv_brush(
             Gradient::new_two_point_radial(conv_point(c0), r0, conv_point(c1), r1)
                 .with_extend(conv_extend(extend))
                 .with_stops(ColorStopsConverter(color_stops, cpal, foreground_brush)),
-        ),
+        )
+        .into(),
         skrifa::color::Brush::SweepGradient {
             c0,
             start_angle,
             end_angle,
             color_stops,
             extend,
-        } => Brush::Gradient(
-            // TODO: This is upside-down, see
-            // https://github.com/linebender/vello/pull/1221
-            Gradient::new_sweep(
-                conv_point(c0),
-                start_angle.to_radians(),
-                end_angle.to_radians(),
-            )
-            .with_extend(conv_extend(extend))
-            .with_stops(ColorStopsConverter(color_stops, cpal, foreground_brush)),
-        ),
+        } => ColrBrush {
+            // COLR measures a sweep's angles counter-clockwise in its y-up
+            // space; Vello's sweep turns the other way in the space it is
+            // given (from +x towards -y there, on screen counter-clockwise
+            // in y-down), so in font units it came out mirrored about the
+            // centre's horizontal (rinch #3153). The gradient is defined in
+            // font units mirrored in y, and its transform mirrors it back.
+            brush: Brush::Gradient(
+                Gradient::new_sweep(
+                    Point::new(c0.x.into(), -f64::from(c0.y)),
+                    start_angle.to_radians(),
+                    end_angle.to_radians(),
+                )
+                .with_extend(conv_extend(extend))
+                .with_stops(ColorStopsConverter(
+                    color_stops,
+                    cpal,
+                    foreground_brush,
+                )),
+            ),
+            transform: Affine::FLIP_Y,
+        },
     }
 }
 
