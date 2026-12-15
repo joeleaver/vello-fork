@@ -26,6 +26,10 @@
     clippy::allow_attributes_without_reason
 )]
 
+// A dev-dependency for the COLR tests in `tests/`; the library's own unit
+// tests see it too, and use nothing from it.
+#[cfg(test)]
+use skrifa as _;
 use std::env;
 use std::io::ErrorKind;
 use std::num::NonZeroUsize;

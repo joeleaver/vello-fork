@@ -4645,6 +4645,7 @@ dependencies = [
  "png",
  "pollster",
  "scenes",
+ "skrifa 0.44.0",
  "vello",
 ]
 
