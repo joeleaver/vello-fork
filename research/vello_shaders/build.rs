@@ -133,12 +133,16 @@ fn write_naga_ir(_: &mut String, _: &str, _: &ShaderInfo) -> Result<(), fmt::Err
 fn write_naga_ir(buf: &mut String, name: &str, info: &ShaderInfo) -> Result<(), fmt::Error> {
     let dir = Path::new(&env::var_os("OUT_DIR").unwrap()).join("naga_ir");
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("{name}.postcard"));
-    std::fs::write(&path, postcard::to_allocvec(&info.module).unwrap()).unwrap();
+    let file = format!("{name}.postcard");
+    let bytes = postcard::to_allocvec(&info.module).unwrap();
+    std::fs::write(dir.join(&file), bytes).unwrap();
+    // The generated source names the file relative to `OUT_DIR`, never by the absolute path,
+    // so that it is the same in every build folder and compiler caches can share the result
+    // (rinch #3946).
     writeln!(
         buf,
-        "            naga_ir: Cow::Borrowed(include_bytes!({:?})),",
-        path.display().to_string()
+        "            naga_ir: Cow::Borrowed(include_bytes!(concat!(env!(\"OUT_DIR\"), {:?}))),",
+        format!("/naga_ir/{file}")
     )
 }
 
