@@ -1,5 +1,8 @@
 {
     "timeouts": {
         "script": 1200000
+    },
+    "goog:chromeOptions": {
+        "args": ["--enable-unsafe-swiftshader"]
     }
 }
