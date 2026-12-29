@@ -24,6 +24,9 @@ changes for the fork:
   **`cargo test (wasm32, …)`** are the snapshot tests (`vello_tests`,
   `vello_research_tests`), which compare renders against the PNG files in
   `vello_tests/snapshots` and `research/vello_research_tests/snapshots`.
+- The hosted runners have no GPU, so each crate with browser tests has a
+  `webdriver.json` that passes Chrome `--enable-unsafe-swiftshader`. Without it
+  `getContext("webgl2")` returns null there.
 - The Zulip failure notice runs only in `linebender/vello`, which has its
   secrets.
 
