@@ -5,7 +5,7 @@ use vello_encoding::{BumpAllocators, LineSoup, Path, SegmentCount, Tile};
 
 use super::{
     CpuBinding,
-    util::{ONE_MINUS_ULP, ROBUST_EPSILON, Vec2, span},
+    util::{ONE_MINUS_ULP, ROBUST_EPSILON, Vec2, line_first_step, span},
 };
 
 const TILE_SCALE: f32 = 1.0 / 16.0;
@@ -131,6 +131,7 @@ fn path_count_main(
         let mut last_z = (a * (imin as f32 - 1.0) + b).floor();
         let seg_base = bump.seg_counts;
         bump.seg_counts += imax - imin;
+        let first_step = line_first_step(x0, y0, is_positive_slope, bbox);
         for i in imin..imax {
             let zf = a * i as f32 + b;
             let z = zf.floor();
@@ -145,7 +146,7 @@ fn path_count_main(
             // .segments is another name for the .count field; it's overloaded
             let seg_within_slice = tile[(base + x) as usize].segment_count_or_ix;
             tile[(base + x) as usize].segment_count_or_ix += 1;
-            let counts = (seg_within_slice << 16) | i;
+            let counts = (seg_within_slice << 16) | (i.wrapping_sub(first_step) & 0xffff);
             let seg_count = SegmentCount { line_ix, counts };
             seg_counts[(seg_base + i - imin) as usize] = seg_count;
             last_z = z;

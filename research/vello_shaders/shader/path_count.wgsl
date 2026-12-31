@@ -171,6 +171,7 @@ fn main(
         }
         var last_z = floor(a * (f32(imin) - 1.0) + b);
         let seg_base = atomicAdd(&bump.seg_counts, imax - imin);
+        let first_step = line_first_step(x0, y0, is_positive_slope, bbox);
         for (var i = imin; i < imax; i++) {
             let subix = i;
             // coarse rasterization logic
@@ -188,7 +189,7 @@ fn main(
             }
             let seg_within_slice = atomicAdd(&tile[base + x].segment_count_or_ix, 1u);
             // Pack two count values into a single u32
-            let counts = (seg_within_slice << 16u) | subix;
+            let counts = (seg_within_slice << 16u) | ((subix - first_step) & 0xffffu);
             let seg_count = SegmentCount(line_ix, counts);
             let seg_ix = seg_base + i - imin;
             if seg_ix < config.seg_counts_size {

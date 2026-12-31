@@ -5,7 +5,7 @@ use vello_encoding::{BumpAllocators, LineSoup, Path, PathSegment, SegmentCount, 
 
 use super::{
     CpuBinding,
-    util::{ONE_MINUS_ULP, ROBUST_EPSILON, Vec2, span},
+    util::{ONE_MINUS_ULP, ROBUST_EPSILON, Vec2, line_first_step, span},
 };
 
 const TILE_WIDTH: u32 = 16;
@@ -25,7 +25,6 @@ fn path_tiling_main(
         let line = lines[seg_count.line_ix as usize];
         let counts = seg_count.counts;
         let seg_within_slice = counts >> 16;
-        let seg_within_line = counts & 0xffff;
 
         // coarse rasterization logic
         let p0 = Vec2::from_array(line.p0);
@@ -53,9 +52,6 @@ fn path_tiling_main(
             a -= ROBUST_EPSILON.copysign(robust_err);
         }
         let x0 = xt0 * sign + if is_positive_slope { 0.0 } else { -1.0 };
-        let z = (a * seg_within_line as f32 + b).floor();
-        let x = x0 as i32 + (sign * z) as i32;
-        let y = (y0 + seg_within_line as f32 - z) as i32;
 
         let path = paths[line.path_ix as usize];
         let bbox = path.bbox;
@@ -65,6 +61,12 @@ fn path_tiling_main(
             bbox[2] as i32,
             bbox[3] as i32,
         ];
+        let first_step = line_first_step(x0, y0, is_positive_slope, bbox);
+        let seg_within_line = first_step + (counts & 0xffff);
+        let z = (a * seg_within_line as f32 + b).floor();
+        let x = x0 as i32 + (sign * z) as i32;
+        let y = (y0 + seg_within_line as f32 - z) as i32;
+
         let stride = bbox[2] - bbox[0];
         let tile_ix = path.tiles as i32 + (y - bbox[1]) * stride + x - bbox[0];
         let tile = tiles[tile_ix as usize];

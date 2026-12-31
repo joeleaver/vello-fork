@@ -29,7 +29,20 @@ struct SegmentCount {
     // Reference to element of LineSoup array
     line_ix: u32,
     // Two count values packed into a single u32
-    // Lower 16 bits: index of segment within line
+    // Lower 16 bits: index of segment within line, less `line_first_step`
     // Upper 16 bits: index of segment within segment slice
     counts: u32,
+}
+
+// How many of a line's steps (tiles, from its top end) come before any that can
+// be in `bbox`, its path's tiles. `x0` and `y0` are the line's first tile.
+//
+// A step's index is packed in 16 bits, and a line that starts far above or
+// beside the target reaches it after more steps than that: 65536 tiles are a
+// million pixels. Counted from here, an index is less than the bbox's width
+// and height together. Two steps short, so rounding cannot make one negative.
+fn line_first_step(x0: f32, y0: f32, is_positive_slope: bool, bbox: vec4<i32>) -> u32 {
+    let above = f32(bbox.y) - y0;
+    let beside = select(x0 - f32(bbox.z), f32(bbox.x) - x0, is_positive_slope);
+    return u32(max(above - 1.0, 0.0)) + u32(max(beside - 1.0, 0.0));
 }

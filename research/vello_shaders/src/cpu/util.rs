@@ -197,6 +197,18 @@ pub(crate) fn span(a: f32, b: f32) -> u32 {
     (a.max(b).ceil() - a.min(b).floor()).max(1.0) as u32
 }
 
+/// How many of a line's steps come before any that can be in `bbox`, its
+/// path's tiles: see `line_first_step` in `shader/shared/segment.wgsl`.
+pub(crate) fn line_first_step(x0: f32, y0: f32, is_positive_slope: bool, bbox: [i32; 4]) -> u32 {
+    let above = bbox[1] as f32 - y0;
+    let beside = if is_positive_slope {
+        bbox[0] as f32 - x0
+    } else {
+        x0 - bbox[2] as f32
+    };
+    (above - 1.0).max(0.0) as u32 + (beside - 1.0).max(0.0) as u32
+}
+
 const DRAWTAG_NOP: u32 = 0;
 
 /// Read draw tag, guarded by number of draw objects.
