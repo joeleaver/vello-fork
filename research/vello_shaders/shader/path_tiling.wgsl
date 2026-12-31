@@ -46,7 +46,6 @@ fn main(
         let line = lines[seg_count.line_ix];
         let counts = seg_count.counts;
         let seg_within_slice = counts >> 16u;
-        let seg_within_line = counts & 0xffffu;
 
         // coarse rasterization logic
         let is_down = line.p1.y >= line.p0.y;
@@ -74,12 +73,15 @@ fn main(
             a -= ROBUST_EPSILON * sign(robust_err);
         }
         let x0i = i32(xt0 * x_sign + 0.5 * (x_sign - 1.0));
+
+        let path = paths[line.path_ix];
+        let bbox = vec4<i32>(path.bbox);
+        let first_step = line_first_step(f32(x0i), y0i, is_positive_slope, bbox);
+        let seg_within_line = first_step + (counts & 0xffffu);
         let z = floor(a * f32(seg_within_line) + b);
         let x = x0i + i32(x_sign * z);
         let y = i32(y0i + f32(seg_within_line) - z);
 
-        let path = paths[line.path_ix];
-        let bbox = vec4<i32>(path.bbox);
         let stride = bbox.z - bbox.x;
         let tile_ix = i32(path.tiles) + (y - bbox.y) * stride + x - bbox.x;
         let tile = tiles[tile_ix];

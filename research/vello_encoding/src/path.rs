@@ -207,6 +207,7 @@ pub struct SegmentCount {
     //     segment_within_line: u16,
     //     segment_within_slice: u16,
     // However, here we mirror the way it's written in WGSL
+    // (`segment_within_line` less `line_first_step`).
     pub counts: u32,
 }
 
